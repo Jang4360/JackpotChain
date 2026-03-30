@@ -1,24 +1,25 @@
 # Redis — JackpotChain 캐시 전략과 임시 저장소
 
-> 작성일: 2026-03-26
-> 기준: `docker-compose.local.yml`, `docker-compose.prod.yml`, `application.yml`, `RedisAuthChallengeRepository.java`
+> 작성일: 2026-03-26 / 최종 수정: 2026-03-30
+> 기준: `docker-compose.local.yml`, `docker-compose.prod.yml`, `application.yml`, `CacheConfig.java`, `RedisAuthChallengeRepository.java`, `JackpotChainHttpRpcClient.java`, `BlockchainQueryService.java`
 
 ---
 
 ## 1. 왜 Redis인가 — 문제부터 시작하기
 
-JackpotChain 백엔드의 대시보드 API를 보면 단일 요청 하나가 RPC를 22회 이상 호출한다.
+JackpotChain 백엔드의 대시보드 API를 보면 단일 요청 하나가 RPC를 23회 호출한다.
 
 ```
 GET /api/v1/blockchain/dashboard
     → getBlockchainInfo()    (1회)
     → getPeerInfo()          (1회)
+    → getMempoolTransactionCount() (1회)
     → getBlockHash() × 10   (10회)
     → getBlock()     × 10   (10회)
-    합계: 22회 RPC
+    합계: 23회 RPC
 ```
 
-블록은 수십 초에 한 번 생성된다. 5초마다 폴링하는 사용자 10명이 있으면 초당 44회 RPC가 Node에 쏟아진다. 블록이 생성되지도 않았는데 같은 데이터를 22번 다시 가져오는 것은 명백한 낭비다.
+블록은 수십 초에 한 번 생성된다. 5초마다 폴링하는 사용자 10명이 있으면 초당 46회 RPC가 Node에 쏟아진다. 블록이 생성되지도 않았는데 같은 데이터를 23번 다시 가져오는 것은 명백한 낭비다.
 
 **해결의 핵심**: 짧은 시간 동안 변하지 않는 데이터를 메모리에 보관해 두고, 다음 요청이 오면 RPC 없이 즉시 돌려준다.
 
@@ -61,7 +62,7 @@ Green 서버: 로컬 캐시 → dashboard = {height: 101} (캐시 워밍 전)
 
 | 특징 | 의미 | 이 프로젝트의 이유 |
 |------|------|------------------|
-| In-Memory | 디스크 I/O 없음 → μs 응답 | RPC 22회를 캐시 1회로 대체 |
+| In-Memory | 디스크 I/O 없음 → μs 응답 | RPC 23회를 캐시 1회로 대체 |
 | TTL 네이티브 | 키마다 만료 시간 설정, 자동 삭제 | 만료 스케줄러 불필요 |
 | 원자적 연산 | SET NX, HINCRBY 등 단일 명령이 원자적 | 분산 락, 중복 방지 |
 
@@ -73,7 +74,7 @@ Green 서버: 로컬 캐시 → dashboard = {height: 101} (캐시 워밍 전)
 
 ### 3-1. Challenge Store — 인증 챌린지 임시 저장
 
-`RedisAuthChallengeRepository.java`가 이미 운영 중인 패턴이다.
+`RedisAuthChallengeRepository.java`가 운영 중인 패턴이다.
 
 ```java
 // 키 패턴: auth:challenge:{challengeId}
@@ -105,7 +106,7 @@ auth:
 
 ### 3-2. Cache-Aside — RPC 응답 캐싱
 
-대시보드, 잭팟 풀 같은 RPC 조회 결과를 캐시하는 패턴이다.
+대시보드와 블록 데이터의 RPC 조회 결과를 캐싱하는 패턴으로, 현재 구현되어 운영 중이다.
 
 > **Cache-Aside 패턴:** 애플리케이션이 직접 캐시를 관리하는 전략. 조회 요청이 오면 먼저 캐시를 확인하고(Hit이면 즉시 반환), 없으면(Miss) 원본 소스에서 가져온 뒤 캐시에 저장한다. 캐시가 원본과 별개로 동작하므로 캐시가 없어도 서비스는 느려질 뿐 중단되지 않는다(Graceful Degradation).
 
@@ -118,7 +119,7 @@ Redis 확인 ──▶ Hit  → 즉시 반환 (< 1ms)
    Miss
     │
     ▼
-RPC 22회 호출 → 응답 조합
+RPC 호출 → 응답 조합
     │
     ▼
 Redis에 저장 (TTL 설정)
@@ -127,40 +128,60 @@ Redis에 저장 (TTL 설정)
 응답 반환
 ```
 
-`BlockchainQueryService.getDashboard()`는 현재 캐시 없이 매번 RPC를 호출한다. Cache-Aside를 적용하면 다음과 같이 바뀐다.
+`CacheConfig.java`에서 `@EnableCaching`을 활성화하고 캐시별 TTL을 설정한다.
 
 ```java
-// Cache-Aside 적용 예시
-public BlockchainDashboardResponse getDashboard(int limit) {
-    String cacheKey = "dashboard:blockchain:" + limit;
+// global/config/CacheConfig.java
+@EnableCaching
+@Configuration
+public class CacheConfig {
 
-    // 1. 캐시 확인
-    String cached = redisTemplate.opsForValue().get(cacheKey);
-    if (cached != null) {
-        return objectMapper.readValue(cached, BlockchainDashboardResponse.class);
+    @Bean
+    public RedisCacheManager cacheManager(RedisConnectionFactory connectionFactory) {
+        ObjectMapper objectMapper = new ObjectMapper()
+            .registerModule(new JavaTimeModule())
+            .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS)
+            .activateDefaultTyping(
+                LaissezFaireSubTypeValidator.instance,
+                ObjectMapper.DefaultTyping.EVERYTHING,
+                JsonTypeInfo.As.PROPERTY
+            );
+
+        RedisCacheConfiguration base = RedisCacheConfiguration.defaultCacheConfig()
+            .serializeKeysWith(RedisSerializationContext.SerializationPair
+                .fromSerializer(new StringRedisSerializer()))
+            .serializeValuesWith(RedisSerializationContext.SerializationPair
+                .fromSerializer(new GenericJackson2JsonRedisSerializer(objectMapper)))
+            .disableCachingNullValues();
+
+        return RedisCacheManager.builder(connectionFactory)
+            .withInitialCacheConfigurations(Map.of(
+                "blockHash", base.entryTtl(Duration.ofMinutes(10)),
+                "block",     base.entryTtl(Duration.ofMinutes(10)),
+                "dashboard", base.entryTtl(Duration.ofSeconds(3))
+            ))
+            .build();
     }
-
-    // 2. 캐시 미스 → RPC 22회 호출
-    BlockchainDashboardResponse response = fetchFromRpc(limit);
-
-    // 3. 결과를 Redis에 5초 TTL로 저장
-    redisTemplate.opsForValue().set(
-        cacheKey,
-        objectMapper.writeValueAsString(response),
-        Duration.ofSeconds(5)
-    );
-
-    return response;
 }
 ```
 
-Spring의 `@Cacheable` 어노테이션을 쓰면 이 패턴을 선언적으로 표현할 수 있다.
+Spring의 `@Cacheable` 어노테이션으로 각 메서드에 캐시를 선언적으로 적용한다.
 
 ```java
-@Cacheable(value = "dashboard-blockchain", key = "#limit")
+// rpc/JackpotChainHttpRpcClient.java
+@Cacheable(value = "blockHash", key = "#height")
+public String getBlockHash(long height) { ... }
+// → 같은 height로 두 번째 요청부터는 RPC 호출 없이 Redis에서 즉시 반환
+
+@Cacheable(value = "block", key = "#blockHash")
+public JackpotChainBlock getBlock(String blockHash) { ... }
+// → 같은 블록 해시로 두 번째 요청부터는 RPC 호출 없이 Redis에서 즉시 반환
+
+// service/BlockchainQueryService.java
+@Cacheable(value = "dashboard", key = "#limit")
 public BlockchainDashboardResponse getDashboard(int limit) {
-    // 캐시 미스 시에만 실행됨
-    return fetchFromRpc(limit);
+    // 캐시 미스 시에만 실행됨 — RPC 23회 호출
+    ...
 }
 ```
 
@@ -170,26 +191,21 @@ public BlockchainDashboardResponse getDashboard(int limit) {
 
 TTL을 하나로 통일하지 않는 이유는 데이터마다 "얼마나 낡아도 허용할 수 있는가"가 다르기 때문이다.
 
-| 데이터 | 변화 주기 | 적용 TTL | 근거 |
-|--------|---------|---------|------|
-| 블록 높이, 최근 블록 목록 | 블록 생성 간격 (수십 초) | 5초 | 사용자가 5초 지연 허용 가능 |
-| 피어 수, 잭팟 풀 잔액 | 블록 생성마다 소폭 변화 | 10초 | 실시간성 낮음, 블록 생성보다 짧은 TTL |
-| 로또 개요 (totalEntries) | Commit 발생 시 | 30초 | 집계 수치는 실시간 불필요 |
-| 관리자 통계 (오늘 Commit 수) | Commit 발생 시 | 60초 | 관리자 화면은 지연 허용 |
-| 교환 정보 (jack_per_pot) | 거의 변하지 않음 | 5분 | 운영자가 직접 변경하는 설정값 |
-| 인증 챌린지 | 1회 사용 후 즉시 폐기 | 300초 (상한) | 발급 후 5분 내 서명하지 않으면 만료 |
+### 현재 구현된 TTL
+
+| 캐시 이름 | 키 | 적용 TTL | 근거 |
+|----------|-----|---------|------|
+| `blockHash` | 블록 높이(long) | **10분** | 한 번 확정된 블록의 해시는 절대 변하지 않음 |
+| `block` | 블록 해시(string) | **10분** | 블록 내용 또한 불변. 10분은 사실상 "영구"에 가까움 |
+| `dashboard` | limit 파라미터(int) | **3초** | 블록 높이·피어 수 등 실시간성 요구 데이터 포함 |
+| `auth:challenge:*` | UUID | **300초(5분)** | 인증 챌린지는 발급 후 5분 내 서명하지 않으면 만료 |
 
 TTL이 너무 짧으면: 캐시 미스가 자주 발생해 RPC 부하가 줄지 않는다.
 TTL이 너무 길면: 블록이 새로 생성됐어도 낡은 데이터를 계속 제공한다(stale data).
 
-**TTL만으로 해결이 안 되는 케이스**: Commit 직후 사용자가 자신의 참여 내역을 바로 볼 수 있어야 한다. 30초 TTL을 기다릴 수 없으므로 `@CacheEvict`로 Commit 성공 즉시 해당 캐시를 삭제한다.
+블록 데이터(`blockHash`, `block`)에 10분 TTL을 설정한 이유는 블록체인 블록 자체가 불변(immutable)이기 때문이다. 높이 1000번 블록의 내용은 영원히 동일하다. 따라서 캐시 유효 기간을 짧게 잡을 이유가 없다.
 
-```java
-@CacheEvict(value = "lotto-overview", key = "#request.fromAddress()")
-public String commit(LottoCommitRequest request) {
-    return jackpotChainRpcClient.sendRawTransaction(request.signedTxHex());
-}
-```
+대시보드(`dashboard`)를 3초로 짧게 설정한 이유는 getBlockchainInfo, getPeerInfo, getMempoolTransactionCount 등 실시간 상태 값이 포함되어 있어서다. 3초에 1번만 RPC를 실제로 호출하고, 그 사이에 아무리 많은 요청이 와도 Redis에서 즉시 응답한다.
 
 ---
 
@@ -249,11 +265,11 @@ Redis는 기본적으로 단일 스레드로 명령을 처리한다. 직관적�
 > **Cache Stampede(캐시 스탬피드):** TTL이 만료된 직후 동시에 여러 요청이 쏟아지면 모두 캐시 미스가 되어 동시에 백엔드(RPC/DB)를 호출하는 현상. Thundering Herd라고도 한다.
 
 ```
-t=0: Redis에 캐시 저장 (TTL 5초)
-t=5: TTL 만료 → 동시 요청 10개 → 전부 Miss
-       → 10개 요청이 모두 동시에 RPC 22회씩 호출
-       → 10 × 22 = 220회 RPC가 Node에 폭발
-t=5+: 10개가 각자 캐시를 갱신 → 9번은 중복 갱신
+t=0: Redis에 캐시 저장 (TTL 3초)
+t=3: TTL 만료 → 동시 요청 10개 → 전부 Miss
+       → 10개 요청이 모두 동시에 RPC 23회씩 호출
+       → 10 × 23 = 230회 RPC가 Node에 폭발
+t=3+: 10개가 각자 캐시를 갱신 → 9번은 중복 갱신
 ```
 
 완전한 해결책은 Redis 분산 락으로 한 요청만 RPC를 수행하게 만드는 것이다.
@@ -328,7 +344,7 @@ Write-Behind는 쓰기를 캐시에만 먼저 하고 DB 반영은 비동기로 �
 
 **Q2. Cache Stampede는 어떤 문제이고 어떻게 해결하는가?**
 
-TTL이 만료된 직후 동시에 N개의 요청이 쏟아지면 모두 캐시 미스가 되어 N개가 동시에 RPC를 호출한다. 대시보드 TTL 5초, 동시 요청 10개라면 10 × 22 = 220회 RPC가 순간 폭발한다.
+TTL이 만료된 직후 동시에 N개의 요청이 쏟아지면 모두 캐시 미스가 되어 N개가 동시에 RPC를 호출한다. 대시보드 TTL 3초, 동시 요청 10개라면 10 × 23 = 230회 RPC가 순간 폭발한다.
 
 해결책은 Redis 분산 락을 활용해 첫 번째 요청만 RPC를 수행하게 하는 것이다. `SET lock:cache:dashboard 1 NX EX 3`으로 락을 잡은 요청만 RPC를 실행하고, 락 획득에 실패한 요청은 100ms 대기 후 캐시를 재조회한다(이미 갱신됐을 것이다).
 
@@ -374,7 +390,7 @@ TTL이 너무 짧으면 캐시가 거의 항상 만료 상태라 Cache Miss가 �
 
 TTL이 너무 길면 실제 데이터가 변했는데도 낡은 데이터(stale data)를 오랫동안 제공한다. 예를 들어 TTL을 10분으로 잡으면 새 블록이 생성된 지 10분이 지나도 이전 블록 높이를 보여준다. 사용자 신뢰를 잃는다.
 
-적절한 TTL은 "이 데이터가 얼마나 자주 바뀌는가"와 "사용자가 얼마나 오래된 데이터를 허용하는가"의 균형점이다. 블록 높이는 5초(사용자가 실시간에 민감), 교환 비율은 5분(거의 변하지 않음)으로 차등 설정한 이유다.
+적절한 TTL은 "이 데이터가 얼마나 자주 바뀌는가"와 "사용자가 얼마나 오래된 데이터를 허용하는가"의 균형점이다. 블록 해시/내용은 불변이므로 10분, 대시보드 전체 응답은 3초(실시간 데이터 포함)로 차등 설정한 이유다.
 
 ---
 
