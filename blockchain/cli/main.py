@@ -90,7 +90,7 @@ def main():
         run_simple_default()
 
 
-def publish_block_event(block, rmq_host, rmq_port, rmq_user, rmq_password):
+def publish_block_event(height, hash_hex, rmq_host, rmq_port, rmq_user, rmq_password):
     """새 블록 이벤트를 RabbitMQ jackpotchain.events Exchange에 발행한다.
     실패해도 예외를 전파하지 않아 노드 동작에 영향을 주지 않는다."""
     import pika
@@ -109,14 +109,14 @@ def publish_block_event(block, rmq_host, rmq_port, rmq_user, rmq_password):
         ch.basic_publish(
             exchange='jackpotchain.events',
             routing_key='node.block.created',
-            body=json.dumps({'height': block.height, 'hash': block.get_hash_hex()}),
+            body=json.dumps({'height': height, 'hash': hash_hex}),
             properties=pika.BasicProperties(
                 content_type='application/json',
                 delivery_mode=2,
             ),
         )
         conn.close()
-        print(f"[RabbitMQ] 발행 완료: node.block.created height={block.height}")
+        print(f"[RabbitMQ] 발행 완료: node.block.created height={height}")
     except Exception as e:
         print(f"[RabbitMQ] 발행 실패 (무시): {e}")
 
@@ -282,7 +282,8 @@ def run_node(args):
                         loop.run_in_executor(
                             None,
                             publish_block_event,
-                            result.block,
+                            new_height,
+                            result.block.get_hash_hex(),
                             args.rabbitmq_host,
                             args.rabbitmq_port,
                             args.rabbitmq_user,
@@ -339,7 +340,8 @@ def run_node(args):
 
             # RabbitMQ에 블록 이벤트 발행
             publish_block_event(
-                block,
+                new_height,
+                block.get_hash_hex(),
                 args.rabbitmq_host,
                 args.rabbitmq_port,
                 args.rabbitmq_user,

@@ -1,9 +1,12 @@
 package ssatto.BE_ssatto.domain.blockchain.service;
 
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+
+import java.util.concurrent.locks.ReentrantLock;
 import ssatto.BE_ssatto.domain.blockchain.entity.Block;
 import ssatto.BE_ssatto.domain.blockchain.entity.Transaction;
 import ssatto.BE_ssatto.domain.blockchain.repository.BlockRepository;
@@ -38,9 +41,12 @@ import java.util.Optional;
 /**
  * 체인 상태를 기준으로 블록/트랜잭션/로또 read-model을 동기화한다.
  */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class BlockchainReadModelSyncService {
+
+    private final ReentrantLock syncLock = new ReentrantLock();
 
     private static final long LOTTO_CLAIMABLE_GAP = 18L;
     private static final long LOTTO_EXPIRE_GAP = 68L;
@@ -64,18 +70,26 @@ public class BlockchainReadModelSyncService {
      */
     @Transactional(propagation = Propagation.REQUIRES_NEW)
     public void syncToTip() {
-        long currentHeight = jackpotChainRpcClient.getBlockCount();
-        long lastSyncedHeight = jackpotPoolRepository.findById(1L)
-            .map(JackpotPool::getLastSyncedHeight)
-            .orElse(0L);
-
-        for (long height = Math.max(1L, lastSyncedHeight + 1L); height <= currentHeight; height++) {
-            syncBlock(height);
+        if (!syncLock.tryLock()) {
+            log.debug("[syncToTip] 이미 동기화 진행 중 — 건너뜀");
+            return;
         }
+        try {
+            long currentHeight = jackpotChainRpcClient.getBlockCount();
+            long lastSyncedHeight = jackpotPoolRepository.findById(1L)
+                .map(JackpotPool::getLastSyncedHeight)
+                .orElse(0L);
 
-        refreshLottoEntries();
-        lottoRankingService.refreshTopRankings();
-        syncJackpotPool(currentHeight);
+            for (long height = Math.max(1L, lastSyncedHeight + 1L); height <= currentHeight; height++) {
+                syncBlock(height);
+            }
+
+            refreshLottoEntries();
+            lottoRankingService.refreshTopRankings();
+            syncJackpotPool(currentHeight);
+        } finally {
+            syncLock.unlock();
+        }
     }
 
     private void syncBlock(long height) {
@@ -246,8 +260,12 @@ public class BlockchainReadModelSyncService {
 
     private void refreshLottoEntries() {
         for (LottoEntry entry : lottoEntryRepository.findAll()) {
-            JackpotChainLottoResult chainResult = jackpotChainRpcClient.checkLottoResult(entry.getCommitHash());
-            updateEntryFromChainResult(entry, chainResult);
+            try {
+                JackpotChainLottoResult chainResult = jackpotChainRpcClient.checkLottoResult(entry.getCommitHash());
+                updateEntryFromChainResult(entry, chainResult);
+            } catch (Exception e) {
+                log.warn("[refreshLottoEntries] commitHash={} 조회 실패, 건너뜀: {}", entry.getCommitHash(), e.getMessage());
+            }
         }
     }
 

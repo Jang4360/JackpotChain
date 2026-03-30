@@ -1,0 +1,86 @@
+// JackpotChain (ssatto) System Architecture
+
+Developer [icon: user]
+User Browser [icon: monitor]
+TUI Miner [icon: terminal]
+Git Repository [icon: github]
+Docker Hub [icon: docker-hub]
+
+Jenkins EC2 [icon: aws-ec2, color: orange] {
+  Jenkins [icon: jenkins]
+}
+
+Main EC2 [icon: aws-ec2] {
+
+  Host Nginx [icon: nginx]
+
+  Prod-Net [color: blue] {
+    Prod Frontend [icon: react]
+    Spring BLUE [icon: spring, color: green]
+    Spring GREEN [icon: spring, color: gray]
+    PostgreSQL [icon: postgresql]
+    Redis [icon: redis]
+    RabbitMQ [icon: rabbitmq]
+    JackpotChain Node PROD [icon: python]
+  }
+
+  Dev-Net [color: yellow] {
+    Dev Frontend [icon: react]
+    Spring DEV [icon: spring]
+    PostgreSQL DEV [icon: postgresql]
+    Redis DEV [icon: redis]
+    RabbitMQ DEV [icon: rabbitmq]
+    JackpotChain Node DEV [icon: python]
+  }
+
+  Monitoring-Net [color: green] {
+    Promtail [icon: promtail]
+    Loki [icon: loki]
+    Grafana [icon: grafana]
+    Prometheus [icon: prometheus]
+    cAdvisor [icon: docker]
+  }
+}
+
+// ── CI/CD ──────────────────────────────────────
+Developer > Git Repository: code push
+Git Repository > Jenkins: webhook trigger
+Jenkins > Docker Hub: build & push image
+Docker Hub > Spring BLUE: image pull / inactive deploy
+Docker Hub > Spring GREEN: image pull / inactive deploy
+Docker Hub > Spring DEV: image pull / dev deploy
+
+// ── User Traffic ───────────────────────────────
+User Browser > Host Nginx: HTTPS
+Host Nginx > Prod Frontend: /
+Host Nginx > Spring BLUE: /api/ (active)
+Host Nginx > Dev Frontend: /dev/
+Host Nginx > Spring DEV: /dev/api
+
+// ── TUI Miner ─────────────────────────────────
+TUI Miner > JackpotChain Node PROD: P2P :8333
+
+// ── Prod-Net Internal ─────────────────────────
+Spring BLUE > PostgreSQL
+Spring BLUE > Redis: challenge TTL, session
+Spring BLUE > RabbitMQ: Outbox publish
+JackpotChain Node PROD > RabbitMQ: node.block.created
+RabbitMQ > Spring BLUE: BlockSyncListener consume
+Spring BLUE > JackpotChain Node PROD: JSON-RPC :8332
+
+// ── Dev-Net Internal ──────────────────────────
+Spring DEV > PostgreSQL DEV
+Spring DEV > Redis DEV: challenge TTL, session
+Spring DEV > RabbitMQ DEV: Outbox publish
+JackpotChain Node DEV > RabbitMQ DEV: node.block.created
+RabbitMQ DEV > Spring DEV: BlockSyncListener consume
+Spring DEV > JackpotChain Node DEV: JSON-RPC :8332
+
+// ── Monitoring ─────────────────────────────────
+Host Nginx > Promtail: access / error logs
+Promtail > Loki: log collect
+cAdvisor > Prometheus: container metrics
+Spring BLUE > Prometheus: /actuator/prometheus
+Spring DEV > Prometheus: /actuator/prometheus
+Loki > Grafana: logs
+Prometheus > Grafana: metrics

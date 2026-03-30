@@ -2,6 +2,7 @@ package ssatto.BE_ssatto.domain.blockchain.service;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.amqp.core.Message;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
 import org.springframework.stereotype.Component;
 import ssatto.BE_ssatto.global.config.RabbitMQConfig;
@@ -20,8 +21,9 @@ public class BlockSyncListener {
     private final BlockchainReadModelSyncService syncService;
 
     @RabbitListener(queues = RabbitMQConfig.QUEUE_BLOCK_SYNC)
-    public void onBlockCreated(String message) {
-        log.info("[BlockSyncListener] node.block.created 수신 — syncToTip 트리거. payload={}", message);
+    public void onBlockCreated(Message message) {
+        String payload = new String(message.getBody(), java.nio.charset.StandardCharsets.UTF_8);
+        log.info("[BlockSyncListener] node.block.created 수신 — syncToTip 트리거. payload={}", payload);
         syncService.syncToTip();
     }
 }
