@@ -9,6 +9,23 @@ clients:
   - url: http://loki:3100/loki/api/v1/push
 
 scrape_configs:
+  - job_name: nginx-error-logs
+    static_configs:
+      - targets: [localhost]
+        labels:
+          job: nginx
+          service: nginx
+          __path__: /var/log/nginx/*-access.log
+    pipeline_stages:
+      - regex:
+          expression: '^(?P<time>\S+) (?P<status>\d+) (?P<method>\S+) (?P<url>\S+) upstream=(?P<upstream>\S+) rt=(?P<rt>\S+) ut=(?P<ut>\S+) client=(?P<client>\S+)$'
+      - labels:
+          status:
+          method:
+      - timestamp:
+          source: time
+          format: RFC3339
+
   - job_name: docker-containers
     docker_sd_configs:
       - host: unix:///var/run/docker.sock
