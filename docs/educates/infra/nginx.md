@@ -151,6 +151,90 @@ exit 1   # 실패 → deploy-prod.sh 전체 중단
 
 ---
 
+## 502/504 에러 로그 모니터링 — Loki 연동
+
+### 왜 nginx 로그를 따로 수집하는가
+
+Spring Boot 컨테이너가 죽거나 응답 불능이 되면 nginx는 502 Bad Gateway 또는 504 Gateway Timeout을 반환한다. 이 경우 Spring 자체가 죽어있으므로 Spring 로그에는 아무것도 남지 않는다. 장애 원인을 파악하려면 "언제, 어떤 요청에서, nginx가 어떤 upstream으로 보냈을 때 실패했는가"를 알아야 한다. 이 정보는 nginx 로그에만 존재한다.
+
+Promtail은 기본적으로 Docker 소켓을 통해 컨테이너 stdout을 수집한다. Host에서 동작하는 nginx 로그 파일은 이 방식으로는 수집되지 않아 별도 설정이 필요하다.
+
+### 구현 방식
+
+**1단계 — nginx가 5xx만 기록하도록 설정**
+
+전체 access log를 수집하면 정상 요청 노이즈가 크다. `map` 지시어로 5xx 상태 코드일 때만 로그를 남기는 조건부 로깅을 적용했다.
+
+```nginx
+map $status $log_5xx_only {
+    ~^5  1;
+    default 0;
+}
+
+log_format error_detail '$time_iso8601 $status $request_method $scheme://$host$request_uri '
+                        'upstream=$upstream_addr '
+                        'rt=$request_time ut=$upstream_response_time '
+                        'client=$remote_addr';
+
+server {
+    access_log /var/log/nginx/prod-access.log error_detail if=$log_5xx_only;
+    error_log  /var/log/nginx/prod-error.log warn;
+    ...
+}
+```
+
+`upstream_addr`은 nginx가 실제로 요청을 보낸 백엔드 주소다. Blue-Green 전환 후 잘못된 슬롯으로 요청이 가는 경우를 추적할 수 있다. `upstream_response_time`은 upstream이 응답하는 데 걸린 시간으로, 타임아웃인지 즉시 거절인지 구분하는 데 쓴다.
+
+**2단계 — Promtail이 nginx 로그 파일을 읽도록 설정**
+
+```yaml
+# docker-compose.monitoring.yml — Promtail 볼륨 추가
+volumes:
+  - /var/log/nginx:/var/log/nginx:ro   # 추가
+
+# monitoring/promtail/config.yml — 새 scrape job 추가
+scrape_configs:
+  - job_name: nginx-error-logs
+    static_configs:
+      - targets: [localhost]
+        labels:
+          job: nginx
+          service: nginx
+          __path__: /var/log/nginx/*-access.log
+    pipeline_stages:
+      - regex:
+          expression: '^(?P<time>\S+) (?P<status>\d+) (?P<method>\S+) ...'
+      - labels:
+          status:
+          method:
+```
+
+`docker_sd_configs`(Docker 자동 발견)와 달리 `static_configs`는 파일 경로를 직접 지정한다. `/var/log/nginx/*-access.log` 패턴으로 prod/dev 로그 파일을 모두 수집한다.
+
+**3단계 — EC2 적용 (1회성 수동 작업)**
+
+nginx 설정은 Jenkinsfile이 EC2에 자동 복사하지 않으므로, 코드 변경 후 EC2에서 직접 적용이 필요하다.
+
+```bash
+sudo cp ~/deploy-repo/nginx/jackpotchain.conf /etc/nginx/conf.d/
+sudo nginx -t && sudo nginx -s reload
+# 이후 Jenkins 배포로 Promtail 컨테이너 재시작 → 볼륨·config 자동 반영
+```
+
+### 데이터 흐름
+
+```
+Host nginx (502/504 발생)
+  └─► /var/log/nginx/prod-access.log  (로그 파일 기록)
+        └─► Promtail (볼륨 마운트로 파일 읽기)
+              └─► Loki (status, method 라벨로 저장)
+                    └─► Grafana (로그 조회 및 알림)
+```
+
+> **왜 전체 access log가 아닌 5xx만?** 정상 트래픽 로그는 Loki 저장 공간만 소비하고 분석 가치가 낮다. 에러 로그를 선별 수집하면 저장 비용을 줄이면서 장애 신호를 놓치지 않는다. 정상 트래픽 메트릭(요청 수, 응답 시간)은 Prometheus + Spring Actuator가 이미 담당한다.
+
+---
+
 ## 트레이드오프 — 정직하게 말할 것들
 
 **자원 사용**: Blue와 Green 두 슬롯을 유지하므로 메모리가 두 배 필요하다. Spring Boot 컨테이너 하나가 512MB~1GB를 쓴다면, 배포 중에는 두 컨테이너가 동시에 실행된다. EC2 인스턴스 스펙에 여유가 있어야 한다.
@@ -184,6 +268,14 @@ jackpotchain.conf에는 `/api/`와 `/` 두 가지 location 블록만 있다. `/i
 **Q. SPA 라우팅은 어떻게 처리하나?**
 
 React SPA는 클라이언트 사이드 라우팅을 사용한다. `/lotto`나 `/wallet` 같은 경로로 직접 접근하면 서버에는 해당 파일이 없어 404가 반환된다. FE nginx 컨테이너의 설정에서 `try_files $uri $uri/ /index.html`로 모든 경로를 `index.html`로 폴백시켜 React Router가 처리하게 한다.
+
+**Q. Spring 로그가 있는데 nginx 로그를 따로 Loki에 수집하는 이유는?**
+
+Spring이 죽은 상황에서는 Spring 로그 자체가 남지 않습니다. 502/504는 nginx가 upstream으로부터 응답을 받지 못할 때 반환하므로, 이 에러는 오직 nginx 로그에만 기록됩니다. 장애 발생 시점의 요청 URL, upstream 주소, 응답 시간을 nginx 로그에서 확인해야 "어느 슬롯이 죽었는지, 타임아웃인지 즉시 거절인지"를 판단할 수 있습니다.
+
+**Q. 전체 access log 대신 5xx만 수집한 이유는?**
+
+정상 요청(2xx, 3xx)은 Prometheus + Spring Actuator 메트릭으로 이미 집계됩니다. 전체 access log를 Loki에 넣으면 저장 비용이 커지고 실제로 볼 필요 없는 로그가 쌓입니다. 에러 신호만 선별 수집해 Loki의 역할을 장애 탐지에 집중시켰습니다.
 
 **Q. Nginx와 API Gateway의 차이는?**
 

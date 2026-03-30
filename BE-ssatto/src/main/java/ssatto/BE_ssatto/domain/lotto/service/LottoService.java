@@ -2,9 +2,12 @@ package ssatto.BE_ssatto.domain.lotto.service;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
+
+import java.util.concurrent.TimeUnit;
 import ssatto.BE_ssatto.domain.auth.exception.AuthForbiddenException;
 import ssatto.BE_ssatto.domain.auth.util.WalletAuthCrypto;
 import ssatto.BE_ssatto.domain.blockchain.rpc.JackpotChainBalances;
@@ -47,10 +50,14 @@ import java.time.LocalDateTime;
 @RequiredArgsConstructor
 public class LottoService {
 
+    private static final String IDEM_PREFIX = "lotto:idem:";
+    private static final long IDEM_TTL_HOURS = 24L;
+
     private final JackpotChainRpcClient jackpotChainRpcClient;
     private final LottoEntryRepository lottoEntryRepository;
     private final WalletAuthCrypto walletAuthCrypto;
     private final BlockchainReadModelSyncService blockchainReadModelSyncService;
+    private final StringRedisTemplate redisTemplate;
 
     /**
      * 로또 페이지 통합 정보를 조회한다.
@@ -109,7 +116,18 @@ public class LottoService {
     public String commit(String authenticatedWalletAddress, LottoCommitRequest request) {
         validateWalletSubject(authenticatedWalletAddress, request.fromAddress());
         validateCommitRequest(request);
+
+        // 멱등키 중복 확인 — 동일 키로 이미 처리된 경우 기존 txId 반환
+        String idemKey = IDEM_PREFIX + request.idempotencyKey();
+        String existingTxId = redisTemplate.opsForValue().get(idemKey);
+        if (existingTxId != null) {
+            log.info("lotto commit duplicate request detected, returning cached txId. idempotencyKey={}", request.idempotencyKey());
+            return existingTxId;
+        }
+
         String txId = jackpotChainRpcClient.sendRawTransaction(request.signedTxHex());
+        redisTemplate.opsForValue().set(idemKey, txId, IDEM_TTL_HOURS, TimeUnit.HOURS);
+
         BusinessEventLogger.info(
             LoggingEventType.LOTTO_COMMIT_SUBMITTED,
             "lotto commit submitted",

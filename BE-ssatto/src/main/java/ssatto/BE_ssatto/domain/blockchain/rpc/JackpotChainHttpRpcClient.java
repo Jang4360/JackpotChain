@@ -22,9 +22,14 @@ import ssatto.BE_ssatto.global.logging.LoggingEventType;
 import ssatto.BE_ssatto.global.logging.LoggingFields;
 import ssatto.BE_ssatto.global.logging.LoggingUtils;
 
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import ssatto.BE_ssatto.global.config.RpcCircuitBreakerConfig;
 
 import java.net.URI;
 import java.math.BigDecimal;
@@ -34,6 +39,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 /**
  * HTTP 기반 JackpotChain JSON-RPC 클라이언트 구현체다.
@@ -44,10 +50,17 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
 
     private static final long RPC_WARN_THRESHOLD_MS = 1_000L;
     private static final String RPC_DURATION_METRIC = "jackpotchain.rpc.duration";
+    private static final String RPC_FALLBACK_METRIC = "jackpotchain.rpc.fallback";
+    private static final String FALLBACK_PREFIX = "rpc:fallback:";
+    private static final long FALLBACK_TTL_MINUTES = 10L;
 
     private final RestClient restClient;
     private final String rpcEndpoint;
     private final MeterRegistry meterRegistry;
+    private final CircuitBreaker cbRead;
+    private final CircuitBreaker cbWrite;
+    private final StringRedisTemplate redisTemplate;
+    private final int readRetryCount;
 
     /**
      * JSON-RPC 호출용 HTTP 클라이언트를 생성한다.
@@ -56,7 +69,9 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
      * @param properties RPC 엔드포인트 설정
      */
     @Autowired
-    public JackpotChainHttpRpcClient(RestClient.Builder builder, JackpotChainRpcProperties properties, MeterRegistry meterRegistry) {
+    public JackpotChainHttpRpcClient(RestClient.Builder builder, JackpotChainRpcProperties properties,
+                                     MeterRegistry meterRegistry, CircuitBreakerRegistry circuitBreakerRegistry,
+                                     StringRedisTemplate redisTemplate) {
         CloseableHttpClient httpClient = HttpClients.custom()
             .setConnectionManager(PoolingHttpClientConnectionManagerBuilder.create()
                 .setMaxConnTotal(200)
@@ -77,6 +92,10 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
             .build();
         this.rpcEndpoint = normalizedBaseUrl;
         this.meterRegistry = meterRegistry;
+        this.cbRead  = circuitBreakerRegistry.circuitBreaker(RpcCircuitBreakerConfig.CB_READ);
+        this.cbWrite = circuitBreakerRegistry.circuitBreaker(RpcCircuitBreakerConfig.CB_WRITE);
+        this.redisTemplate = redisTemplate;
+        this.readRetryCount = properties.getReadRetryCount();
     }
 
     /**
@@ -88,6 +107,10 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
         this.restClient = restClient;
         this.rpcEndpoint = "test";
         this.meterRegistry = new SimpleMeterRegistry();
+        this.cbRead  = CircuitBreaker.ofDefaults(RpcCircuitBreakerConfig.CB_READ);
+        this.cbWrite = CircuitBreaker.ofDefaults(RpcCircuitBreakerConfig.CB_WRITE);
+        this.redisTemplate = null;
+        this.readRetryCount = 0;
     }
 
     static JackpotChainHttpRpcClient createForTest(RestClient restClient) {
@@ -101,8 +124,14 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
      */
     @Override
     public long getBlockCount() {
-        JsonNode resultNode = invoke("getblockcount", List.of());
-        return asRequiredLong(resultNode, "result");
+        try {
+            JsonNode resultNode = invokeRead("getblockcount", List.of());
+            long count = asRequiredLong(resultNode, "result");
+            cacheReadResult("getblockcount", String.valueOf(count));
+            return count;
+        } catch (CallNotPermittedException | BusinessException e) {
+            return Long.parseLong(getFromCacheOrThrow("getblockcount", e));
+        }
     }
 
     /**
@@ -112,7 +141,7 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
      */
     @Override
     public JackpotChainBlockchainInfo getBlockchainInfo() {
-        JsonNode resultNode = invoke("getblockchaininfo", List.of());
+        JsonNode resultNode = invokeRead("getblockchaininfo", List.of());
         return new JackpotChainBlockchainInfo(
             asRequiredText(resultNode, "chain"),
             asRequiredLong(resultNode, "blocks"),
@@ -129,7 +158,7 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
      */
     @Override
     public JackpotChainBalances getBalances(String address) {
-        JsonNode resultNode = invoke("getbalances", List.of(address));
+        JsonNode resultNode = invokeRead("getbalances", List.of(address));
         return new JackpotChainBalances(
             asRequiredLong(resultNode, "jack_satoshi"),
             asRequiredLong(resultNode, "pot_satoshi")
@@ -144,7 +173,7 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
      */
     @Override
     public List<JackpotChainUnspentOutput> listUnspent(String address) {
-        JsonNode responseNode = invoke("listunspent", List.of(address));
+        JsonNode responseNode = invokeRead("listunspent", List.of(address));
         JsonNode resultNode = responseNode.path("result");
         if (!resultNode.isArray()) {
             throw invalidResponse();
@@ -172,7 +201,7 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
      */
     @Override
     public List<JackpotChainPoolUnspentOutput> listPoolUnspent() {
-        JsonNode responseNode = invoke("listpoolunspent", List.of());
+        JsonNode responseNode = invokeRead("listpoolunspent", List.of());
         JsonNode resultNode = responseNode.path("result");
         if (!resultNode.isArray()) {
             throw invalidResponse();
@@ -199,7 +228,7 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
     @Cacheable(value = "blockHash", key = "#height")
     @Override
     public String getBlockHash(long height) {
-        JsonNode resultNode = invoke("getblockhash", List.of(height));
+        JsonNode resultNode = invokeRead("getblockhash", List.of(height));
         return asRequiredText(resultNode, "result");
     }
 
@@ -212,7 +241,7 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
     @Cacheable(value = "block", key = "#blockHash")
     @Override
     public JackpotChainBlock getBlock(String blockHash) {
-        JsonNode resultNode = invoke("getblock", List.of(blockHash, 1));
+        JsonNode resultNode = invokeRead("getblock", List.of(blockHash, 1));
         return new JackpotChainBlock(
             asRequiredText(resultNode, "hash"),
             asRequiredInt(resultNode, "confirmations"),
@@ -241,7 +270,7 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
      */
     @Override
     public JackpotChainIndexedBlock getIndexedBlock(String blockHash) {
-        JsonNode resultNode = invoke("getblock", List.of(blockHash, 2));
+        JsonNode resultNode = invokeRead("getblock", List.of(blockHash, 2));
         JsonNode payload = resultNode.path("result");
         JsonNode transactionsNode = payload.path("tx");
         if (!transactionsNode.isArray()) {
@@ -307,13 +336,30 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
      */
     @Override
     public JackpotChainLottoInfo getLottoInfo() {
-        JsonNode resultNode = invoke("getlottoinfo", List.of());
-        return new JackpotChainLottoInfo(
-            asRequiredLong(resultNode, "pool_balance_satoshi"),
-            asCoinToSatoshi(resultNode, "next_jackpot"),
-            asRequiredLong(resultNode, "total_entries"),
-            asRequiredLong(resultNode, "payout_count")
-        );
+        try {
+            JsonNode resultNode = invokeRead("getlottoinfo", List.of());
+            JackpotChainLottoInfo info = new JackpotChainLottoInfo(
+                asRequiredLong(resultNode, "pool_balance_satoshi"),
+                asCoinToSatoshi(resultNode, "next_jackpot"),
+                asRequiredLong(resultNode, "total_entries"),
+                asRequiredLong(resultNode, "payout_count")
+            );
+            cacheReadResult("getlottoinfo", resultNode.path("result").toString());
+            return info;
+        } catch (CallNotPermittedException | BusinessException e) {
+            String cached = getFromCacheOrThrow("getlottoinfo", e);
+            try {
+                JsonNode cachedNode = new com.fasterxml.jackson.databind.ObjectMapper().readTree(cached);
+                return new JackpotChainLottoInfo(
+                    cachedNode.path("pool_balance_satoshi").asLong(0),
+                    cachedNode.path("next_jackpot_satoshi").asLong(0),
+                    cachedNode.path("total_entries").asLong(0),
+                    cachedNode.path("payout_count").asLong(0)
+                );
+            } catch (Exception ex) {
+                throw new BusinessException(ErrorCode.BLOCKCHAIN_RPC_FAILED);
+            }
+        }
     }
 
     /**
@@ -323,14 +369,32 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
      */
     @Override
     public JackpotChainJackpotPool getJackpotPool() {
-        JsonNode resultNode = invoke("getjackpotpool", List.of());
-        return new JackpotChainJackpotPool(
-            asRequiredLong(resultNode, "balance_satoshi"),
-            asRequiredLong(resultNode, "next_jackpot_satoshi"),
-            asLongOrZero(resultNode, "total_entries"),
-            asCoinToSatoshi(resultNode, "total_collected"),
-            asLongOrZero(resultNode, "snapshot_count")
-        );
+        try {
+            JsonNode resultNode = invokeRead("getjackpotpool", List.of());
+            JackpotChainJackpotPool pool = new JackpotChainJackpotPool(
+                asRequiredLong(resultNode, "balance_satoshi"),
+                asRequiredLong(resultNode, "next_jackpot_satoshi"),
+                asLongOrZero(resultNode, "total_entries"),
+                asCoinToSatoshi(resultNode, "total_collected"),
+                asLongOrZero(resultNode, "snapshot_count")
+            );
+            cacheReadResult("getjackpotpool", resultNode.path("result").toString());
+            return pool;
+        } catch (CallNotPermittedException | BusinessException e) {
+            String cached = getFromCacheOrThrow("getjackpotpool", e);
+            try {
+                JsonNode cachedNode = new com.fasterxml.jackson.databind.ObjectMapper().readTree(cached);
+                return new JackpotChainJackpotPool(
+                    cachedNode.path("balance_satoshi").asLong(0),
+                    cachedNode.path("next_jackpot_satoshi").asLong(0),
+                    cachedNode.path("total_entries").asLong(0),
+                    cachedNode.path("total_collected").asLong(0),
+                    cachedNode.path("snapshot_count").asLong(0)
+                );
+            } catch (Exception ex) {
+                throw new BusinessException(ErrorCode.BLOCKCHAIN_RPC_FAILED);
+            }
+        }
     }
 
     /**
@@ -340,7 +404,7 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
      */
     @Override
     public List<JackpotChainPeerInfo> getPeerInfo() {
-        JsonNode responseNode = invoke("getpeerinfo", List.of());
+        JsonNode responseNode = invokeRead("getpeerinfo", List.of());
         JsonNode resultNode = responseNode.path("result");
         if (!resultNode.isArray()) {
             throw invalidResponse();
@@ -366,7 +430,7 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
      */
     @Override
     public int getMempoolTransactionCount() {
-        JsonNode resultNode = invoke("getmempoolinfo", List.of());
+        JsonNode resultNode = invokeRead("getmempoolinfo", List.of());
         return resultNode.path("size").asInt(0);
     }
 
@@ -378,7 +442,7 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
      */
     @Override
     public JackpotChainLottoResult checkLottoResult(String commitHash) {
-        JsonNode resultNode = invoke("lottocheckresult", List.of(commitHash));
+        JsonNode resultNode = invokeRead("lottocheckresult", List.of(commitHash));
         JsonNode payload = resultNode.path("result");
 
         return new JackpotChainLottoResult(
@@ -402,7 +466,7 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
      */
     @Override
     public JackpotChainExchangeInfo getExchangeInfo() {
-        JsonNode resultNode = invoke("getexchangeinfo", List.of());
+        JsonNode resultNode = invokeRead("getexchangeinfo", List.of());
         return new JackpotChainExchangeInfo(
             asRequiredInt(resultNode, "jack_per_pot"),
             asRequiredInt(resultNode, "min_jack")
@@ -416,7 +480,7 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
      */
     @Override
     public Map<String, MempoolTransactionEntry> getRawMempool() {
-        JsonNode responseNode = invoke("getrawmempool", List.of(true));
+        JsonNode responseNode = invokeRead("getrawmempool", List.of(true));
         JsonNode resultNode = responseNode.path("result");
         if (!resultNode.isObject()) {
             return Map.of();
@@ -444,7 +508,7 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
      */
     @Override
     public JackpotChainOnboardingReward grantOnboardingPotReward(String address) {
-        JsonNode resultNode = invoke("grantonboardingreward", List.of(address));
+        JsonNode resultNode = invokeWrite("grantonboardingreward", List.of(address));
         return new JackpotChainOnboardingReward(
             asRequiredText(resultNode, "tx_id"),
             asCoinToSatoshi(resultNode, "pot_amount")
@@ -463,7 +527,7 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
             throw new BusinessException(ErrorCode.COMMON_INVALID_REQUEST);
         }
 
-        JsonNode resultNode = invoke("sendrawtransaction", List.of(signedTxHex));
+        JsonNode resultNode = invokeWrite("sendrawtransaction", List.of(signedTxHex));
         return asRequiredText(resultNode, "result");
     }
 
@@ -515,6 +579,71 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
                 .tag("outcome", outcome)
                 .register(meterRegistry));
         }
+    }
+
+    /**
+     * 조회성 RPC를 Circuit Breaker(rpc-read)로 감싸고 최대 readRetryCount회 재시도한다.
+     * BLOCKCHAIN_RPC_FAILED(네트워크/HTTP 오류)일 때만 재시도하며, 논리적 오류는 즉시 전파한다.
+     */
+    private JsonNode invokeRead(String method, List<Object> params) {
+        return cbRead.executeSupplier(() -> invokeWithRetry(method, params));
+    }
+
+    /**
+     * 쓰기성 RPC를 Circuit Breaker(rpc-write)로 감싼다. 재시도 없음.
+     * CB OPEN 시 CallNotPermittedException → 호출부에서 503으로 매핑한다.
+     */
+    private JsonNode invokeWrite(String method, List<Object> params) {
+        return cbWrite.executeSupplier(() -> invoke(method, params));
+    }
+
+    /**
+     * 조회성 RPC를 최대 readRetryCount회 재시도한다.
+     * BLOCKCHAIN_RPC_FAILED(네트워크 장애)일 때만 재시도하며, 첫 번째 이후 재시도는 500ms 대기한다.
+     */
+    private JsonNode invokeWithRetry(String method, List<Object> params) {
+        BusinessException lastException = null;
+        for (int attempt = 0; attempt <= readRetryCount; attempt++) {
+            try {
+                if (attempt > 0) {
+                    Thread.sleep(500L);
+                }
+                return invoke(method, params);
+            } catch (BusinessException e) {
+                if (e.getErrorCode() != ErrorCode.BLOCKCHAIN_RPC_FAILED) {
+                    throw e;
+                }
+                lastException = e;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        throw lastException != null ? lastException : new BusinessException(ErrorCode.BLOCKCHAIN_RPC_FAILED);
+    }
+
+    /**
+     * 정보성 조회 성공값을 Redis에 10분간 캐싱한다.
+     */
+    private void cacheReadResult(String method, String value) {
+        if (redisTemplate == null) return;
+        redisTemplate.opsForValue().set(FALLBACK_PREFIX + method, value, FALLBACK_TTL_MINUTES, TimeUnit.MINUTES);
+    }
+
+    /**
+     * CB OPEN 또는 재시도 소진 시 Redis 마지막 성공값을 반환한다.
+     * 캐시 미스 시 원본 예외를 다시 던진다.
+     */
+    private String getFromCacheOrThrow(String method, RuntimeException original) {
+        if (redisTemplate != null) {
+            String cached = redisTemplate.opsForValue().get(FALLBACK_PREFIX + method);
+            if (cached != null) {
+                meterRegistry.counter(RPC_FALLBACK_METRIC, "method", method).increment();
+                log.warn("jackpotchain rpc fallback: serving stale cache for method={}", method);
+                return cached;
+            }
+        }
+        throw original;
     }
 
     private void logSlowRpcIfNeeded(String method, long startedAt) {

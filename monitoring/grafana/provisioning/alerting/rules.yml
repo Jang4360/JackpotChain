@@ -94,18 +94,18 @@ groups:
               refId: threshold
               type: threshold
 
-      # Node 연결 끊김 → CRITICAL
-      # Prometheus가 spring-blue/green/dev target을 scrape하지 못하면 up=0
-      - uid: jc-node-connection-critical
-        title: "[CRITICAL] JackpotChain Node 연결 끊김"
+      # CB OPEN 진입 → CRITICAL (즉시 발동)
+      # rpc-read(1) 또는 rpc-write(1) 중 하나라도 OPEN 상태면 알림
+      - uid: jc-cb-open-critical
+        title: "[CRITICAL] Circuit Breaker OPEN — RPC 차단 중"
         condition: threshold
-        for: 2m
+        for: 0m
         labels:
           severity: critical
           team: jackpotchain
         annotations:
-          summary: "JackpotChain 노드 RPC 연결 실패"
-          description: "최근 2분간 RPC 실패가 지속되고 있습니다."
+          summary: "JackpotChain RPC Circuit Breaker OPEN"
+          description: "CB가 OPEN 상태입니다. RPC 호출이 차단되고 fallback으로 처리 중입니다. name={{ $labels.name }}"
         data:
           - refId: query
             datasourceUid: prometheus
@@ -113,7 +113,7 @@ groups:
               from: 300
               to: 0
             model:
-              expr: sum(rate(jackpotchain_rpc_duration_seconds_count{outcome=~"rpc_error|http_error"}[5m]))
+              expr: max(resilience4j_circuitbreaker_state{name=~"rpc.*"}) by (name)
               refId: query
           - refId: threshold
             datasourceUid: "-100"
@@ -123,7 +123,95 @@ groups:
             model:
               conditions:
                 - evaluator:
-                    params: [0.1]
+                    params: [1]
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params: [query]
+                  reducer:
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: "-100"
+              expression: query
+              refId: threshold
+              type: threshold
+
+      # CB OPEN 2분 이상 지속 → CRITICAL (half-open 후에도 복구 안 됨)
+      - uid: jc-cb-open-sustained
+        title: "[CRITICAL] Circuit Breaker OPEN 2분 이상 지속"
+        condition: threshold
+        for: 2m
+        labels:
+          severity: critical
+          team: jackpotchain
+        annotations:
+          summary: "JackpotChain RPC Circuit Breaker 복구 실패"
+          description: "CB OPEN 상태가 2분 이상 지속되고 있습니다. Half-open 프로브도 실패 중입니다. name={{ $labels.name }}"
+        data:
+          - refId: query
+            datasourceUid: prometheus
+            relativeTimeRange:
+              from: 300
+              to: 0
+            model:
+              expr: max(resilience4j_circuitbreaker_state{name=~"rpc.*"}) by (name)
+              refId: query
+          - refId: threshold
+            datasourceUid: "-100"
+            relativeTimeRange:
+              from: 300
+              to: 0
+            model:
+              conditions:
+                - evaluator:
+                    params: [1]
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params: [query]
+                  reducer:
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: "-100"
+              expression: query
+              refId: threshold
+              type: threshold
+
+      # Fallback 사용 감지 → WARN (CB 없이도 재시도 소진 시 fallback 중)
+      - uid: jc-fallback-active-warn
+        title: "[WARN] RPC Fallback 응답 중"
+        condition: threshold
+        for: 1m
+        labels:
+          severity: warning
+          team: jackpotchain
+        annotations:
+          summary: "JackpotChain RPC Fallback 사용 중"
+          description: "stale 캐시값으로 fallback 응답 중입니다. method={{ $labels.method }}"
+        data:
+          - refId: query
+            datasourceUid: prometheus
+            relativeTimeRange:
+              from: 300
+              to: 0
+            model:
+              expr: sum(rate(jackpotchain_rpc_fallback_total[5m])) by (method)
+              refId: query
+          - refId: threshold
+            datasourceUid: "-100"
+            relativeTimeRange:
+              from: 300
+              to: 0
+            model:
+              conditions:
+                - evaluator:
+                    params: [0]
                     type: gt
                   operator:
                     type: and

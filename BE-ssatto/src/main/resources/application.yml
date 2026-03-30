@@ -47,6 +47,27 @@ jackpotchain:
     url: ${JACKPOTCHAIN_RPC_URL:http://localhost:8332}
     connect-timeout-ms: 2000
     read-timeout-ms: 5000
+    read-retry-count: 2
+
+resilience4j:
+  circuitbreaker:
+    instances:
+      rpc-read:
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 10
+        failure-rate-threshold: 50
+        slow-call-duration-threshold: 3s
+        slow-call-rate-threshold: 80
+        wait-duration-in-open-state: 30s
+        permitted-number-of-calls-in-half-open-state: 2
+        register-health-indicator: true
+      rpc-write:
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 5
+        failure-rate-threshold: 40
+        wait-duration-in-open-state: 60s
+        permitted-number-of-calls-in-half-open-state: 1
+        register-health-indicator: true
 
 management:
   endpoints:

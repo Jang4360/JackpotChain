@@ -11,6 +11,7 @@ public class JackpotChainRpcProperties {
     private String url = "http://localhost:8332";
     private int connectTimeoutMs = 2_000;
     private int readTimeoutMs = 5_000;
+    private int readRetryCount = 2;
 
     /**
      * JackpotChain RPC 기본 URL을 반환한다.
@@ -64,5 +65,23 @@ public class JackpotChainRpcProperties {
      */
     public void setReadTimeoutMs(int readTimeoutMs) {
         this.readTimeoutMs = readTimeoutMs;
+    }
+
+    /**
+     * 조회성 RPC 재시도 횟수를 반환한다.
+     *
+     * @return 재시도 횟수 (기본 2)
+     */
+    public int getReadRetryCount() {
+        return readRetryCount;
+    }
+
+    /**
+     * 조회성 RPC 재시도 횟수를 설정한다.
+     *
+     * @param readRetryCount 재시도 횟수
+     */
+    public void setReadRetryCount(int readRetryCount) {
+        this.readRetryCount = readRetryCount;
     }
 }

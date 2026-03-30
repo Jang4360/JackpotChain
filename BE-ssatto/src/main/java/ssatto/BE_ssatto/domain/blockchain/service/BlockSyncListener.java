@@ -20,7 +20,7 @@ public class BlockSyncListener {
 
     private final BlockchainReadModelSyncService syncService;
 
-    @RabbitListener(queues = RabbitMQConfig.QUEUE_BLOCK_SYNC)
+    @RabbitListener(queues = RabbitMQConfig.QUEUE_BLOCK_SYNC, containerFactory = "blockSyncContainerFactory")
     public void onBlockCreated(Message message) {
         String payload = new String(message.getBody(), java.nio.charset.StandardCharsets.UTF_8);
         log.info("[BlockSyncListener] node.block.created 수신 — syncToTip 트리거. payload={}", payload);

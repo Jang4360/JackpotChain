@@ -31,6 +31,8 @@ import ssatto.BE_ssatto.domain.wallet.entity.WalletActivityType;
 import ssatto.BE_ssatto.domain.wallet.repository.WalletActivityRepository;
 import ssatto.BE_ssatto.domain.wallet.repository.WalletRepository;
 
+import org.springframework.dao.DataIntegrityViolationException;
+
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
@@ -81,7 +83,12 @@ public class BlockchainReadModelSyncService {
                 .orElse(0L);
 
             for (long height = Math.max(1L, lastSyncedHeight + 1L); height <= currentHeight; height++) {
-                syncBlock(height);
+                try {
+                    syncBlock(height);
+                } catch (DataIntegrityViolationException e) {
+                    // unique constraint 위반 = 이미 처리된 블록 (RabbitMQ 재처리 등 중복 동기화 시)
+                    log.warn("[syncToTip] block already exists, skipping. height={}", height);
+                }
             }
 
             refreshLottoEntries();

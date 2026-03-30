@@ -5,11 +5,15 @@ import org.springframework.amqp.core.BindingBuilder;
 import org.springframework.amqp.core.Queue;
 import org.springframework.amqp.core.QueueBuilder;
 import org.springframework.amqp.core.TopicExchange;
+import org.springframework.amqp.rabbit.config.RetryInterceptorBuilder;
+import org.springframework.amqp.rabbit.config.SimpleRabbitListenerContainerFactory;
 import org.springframework.amqp.rabbit.connection.ConnectionFactory;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.amqp.rabbit.retry.RejectAndDontRequeueRecoverer;
 import org.springframework.amqp.support.converter.Jackson2JsonMessageConverter;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.retry.interceptor.RetryOperationsInterceptor;
 
 import java.util.Map;
 
@@ -126,5 +130,40 @@ public class RabbitMQConfig {
         RabbitTemplate template = new RabbitTemplate(connectionFactory);
         template.setMessageConverter(messageConverter);
         return template;
+    }
+
+    // ── Retry / Container Factory ────────────────────────────────────────────
+
+    /**
+     * 메시지 처리 실패 시 최대 3회(1회 원본 + 2회 재시도) 재시도 후 DLQ로 라우팅한다.
+     *
+     * <pre>
+     * 재시도 간격: 1s → 3s (multiplier=3, 지수 백오프)
+     * 3회 모두 실패 → RejectAndDontRequeueRecoverer → DLQ 라우팅
+     * </pre>
+     */
+    @Bean
+    public RetryOperationsInterceptor blockSyncRetryInterceptor() {
+        return RetryInterceptorBuilder.stateless()
+            .maxAttempts(3)
+            .backOffOptions(1_000L, 3.0, 10_000L)
+            .recoverer(new RejectAndDontRequeueRecoverer())
+            .build();
+    }
+
+    /**
+     * block.sync.queue 전용 컨테이너 팩토리.
+     * 재시도 인터셉터를 적용해 처리 실패 시 자동 재시도 후 DLQ 라우팅한다.
+     */
+    @Bean
+    public SimpleRabbitListenerContainerFactory blockSyncContainerFactory(
+            ConnectionFactory connectionFactory,
+            Jackson2JsonMessageConverter messageConverter,
+            RetryOperationsInterceptor blockSyncRetryInterceptor) {
+        SimpleRabbitListenerContainerFactory factory = new SimpleRabbitListenerContainerFactory();
+        factory.setConnectionFactory(connectionFactory);
+        factory.setMessageConverter(messageConverter);
+        factory.setAdviceChain(blockSyncRetryInterceptor);
+        return factory;
     }
 }
