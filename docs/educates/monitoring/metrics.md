@@ -168,6 +168,134 @@ jackpotchain_rpc_duration_seconds_bucket{method="getblockcount",outcome="success
 
 ---
 
+## Grafana 대시보드 — 8개 패널 구성
+
+Grafana 대시보드는 Prometheus가 수집한 메트릭을 PromQL로 쿼리해 시각화한다. 이 프로젝트의 대시보드는 다음 8개 패널로 구성된다.
+
+---
+
+### 1. HTTP Request Rate
+
+**소스 메트릭:** `http_server_requests_seconds_count`
+
+```promql
+sum(rate(http_server_requests_seconds_count{application="jackpotchain-backend"}[1m])) by (uri, method)
+```
+
+**왜 관찰하는가:** 서비스로 들어오는 요청의 초당 건수를 엔드포인트별로 보여준다. 트래픽이 갑자기 줄거나 늘었을 때 이상 징후를 가장 먼저 감지하는 지표다. 배포 직후 트래픽이 이전과 같은 수준으로 들어오는지, 특정 URI에만 요청이 집중되는지(예: 챌린지 발급 폭발)를 파악할 수 있다.
+
+---
+
+### 2. HTTP p95 Latency
+
+**소스 메트릭:** `http_server_requests_seconds_bucket`
+
+```promql
+histogram_quantile(0.95,
+  sum(rate(http_server_requests_seconds_bucket{application="jackpotchain-backend"}[5m])) by (le, uri)
+)
+```
+
+**왜 관찰하는가:** 전체 요청의 95%가 이 시간 안에 응답을 받는다는 의미다. 평균(avg)은 극단값에 민감하지 않아 느린 요청 5%를 숨긴다. p95는 "대부분의 사용자가 느끼는 실제 체감 속도"에 가깝다. 성능 테스트에서 목표 지표(p95 < 500ms)로 사용한 것과 같은 이유다. 이 수치가 올라가기 시작하면 캐시 미스 증가, DB 쿼리 느려짐, RPC 지연 중 하나다.
+
+---
+
+### 3. Lotto Commit / Claim Request Rate
+
+**소스 메트릭:** `http_server_requests_seconds_count`
+
+```promql
+sum(rate(http_server_requests_seconds_count{
+  application="jackpotchain-backend",
+  uri=~".*(commit|claim).*"
+}[1m])) by (uri, status)
+```
+
+**왜 관찰하는가:** 핵심 비즈니스 트랜잭션인 로또 Commit과 Claim의 요청 흐름을 분리해서 본다. 전체 HTTP 요청률에 묻혀 보이지 않는 비즈니스 이벤트를 별도 패널로 뽑는다. `status` 라벨로 200/400/500을 구분해 "Commit 요청이 들어오지만 에러가 많다"는 상황을 빠르게 포착할 수 있다.
+
+---
+
+### 4. HikariCP Connections
+
+**소스 메트릭:** `hikaricp_connections_active`, `hikaricp_connections_pending`, `hikaricp_connections_idle`
+
+```promql
+hikaricp_connections_active{application="jackpotchain-backend"}
+hikaricp_connections_pending{application="jackpotchain-backend"}
+hikaricp_connections_idle{application="jackpotchain-backend"}
+```
+
+**왜 관찰하는가:** DB 커넥션 풀 상태를 실시간으로 보여준다. `pending`이 0보다 크면 요청이 커넥션을 기다리고 있다는 의미로, HikariPool이 병목이라는 직접적 신호다. 성능 테스트 Phase 1에서 `pending=49`가 관측되며 lotto 500 에러의 원인이었다. 이 패널 하나로 "서비스가 느린 이유가 DB 커넥션 고갈인가"를 즉시 판단할 수 있다.
+
+---
+
+### 5. RPC Call Rate & Error Rate
+
+**소스 메트릭:** `jackpotchain_rpc_duration_seconds_count`
+
+```promql
+# 전체 호출률 (메서드별)
+sum(rate(jackpotchain_rpc_duration_seconds_count[1m])) by (method, outcome)
+
+# 에러율 (%)
+sum(rate(jackpotchain_rpc_duration_seconds_count{outcome=~"rpc_error|http_error"}[5m]))
+/
+sum(rate(jackpotchain_rpc_duration_seconds_count[5m])) * 100
+```
+
+**왜 관찰하는가:** JackpotChain 블록체인 노드로 나가는 RPC 호출의 호출량과 실패율을 함께 본다. `outcome=rpc_error`는 노드가 응답은 했지만 에러를 반환한 경우, `http_error`는 노드 자체에 TCP 연결이 안 된 경우다. 에러율이 오르면 노드 이상 신호이고, 호출률이 갑자기 낮아지면 캐시 히트율이 올라간 것(긍정) 또는 요청이 앞단에서 막힌 것(부정)이다.
+
+---
+
+### 6. HTTP 5xx Error Rate
+
+**소스 메트릭:** `http_server_requests_seconds_count`
+
+```promql
+sum(rate(http_server_requests_seconds_count{
+  application="jackpotchain-backend",
+  status=~"5.."
+}[5m]))
+/
+sum(rate(http_server_requests_seconds_count{
+  application="jackpotchain-backend"
+}[5m])) * 100
+```
+
+**왜 관찰하는가:** 서버 내부 에러(5xx)의 비율을 전체 요청 대비 %로 보여준다. 절대 건수가 아닌 비율로 보는 이유는, 트래픽이 많으면 에러 건수도 자연히 늘기 때문이다. 이 값이 1%를 넘어 지속되면 Grafana 알림([CRITICAL])이 Discord로 발송된다. 4xx(클라이언트 에러)는 제외하는데, 잘못된 요청은 서버 문제가 아니기 때문이다.
+
+---
+
+### 7. RPC Duration p95 by Method
+
+**소스 메트릭:** `jackpotchain_rpc_duration_seconds_bucket`
+
+```promql
+histogram_quantile(0.95,
+  sum(rate(jackpotchain_rpc_duration_seconds_bucket[5m])) by (le, method)
+)
+```
+
+**왜 관찰하는가:** RPC 메서드별 p95 응답 시간을 보여준다. `method` 태그로 분리하기 때문에 `getblock`이 느린지, `getblockcount`가 느린지를 구분할 수 있다. 성능 테스트에서 `getblock`·`getblockhash`가 dashboard 9초의 원인임을 이 뷰에서 식별했고, Redis 캐시 적용 후 이 값이 급락하는 것도 이 패널에서 확인할 수 있다. RPC 지연 p95 > 3초가 2분 지속되면 Grafana 알림([WARN])이 발송된다.
+
+---
+
+### 8. HikariCP Acquire Duration p95
+
+**소스 메트릭:** `hikaricp_connections_acquire_seconds_bucket`
+
+```promql
+histogram_quantile(0.95,
+  sum(rate(hikaricp_connections_acquire_seconds_bucket{
+    application="jackpotchain-backend"
+  }[5m])) by (le)
+)
+```
+
+**왜 관찰하는가:** 애플리케이션 코드가 HikariCP에 커넥션을 요청한 시점부터 실제로 커넥션을 받은 시점까지의 대기 시간이다. 패널 4(HikariCP Connections)가 "지금 몇 개가 대기 중인가"를 보여준다면, 이 패널은 "대기가 얼마나 오래 걸리는가"를 보여준다. 두 패널을 함께 보면 HikariPool 병목의 심각도를 정확히 파악할 수 있다. 이 값이 수백 ms를 넘으면 요청 처리 시간 대부분을 커넥션 대기에 쓰고 있다는 뜻이다.
+
+---
+
 ## cAdvisor — 컨테이너 레벨 리소스 계측
 
 Micrometer는 JVM 내부(힙, 스레드, HTTP)를 측정한다. 컨테이너 자체의 CPU, 메모리, 네트워크는 JVM 바깥이다. cAdvisor가 이 영역을 담당한다.
@@ -260,14 +388,15 @@ rate(jvm_gc_pause_seconds_sum[5m]) / rate(jvm_gc_pause_seconds_count[5m])
 
 Grafana 알림 규칙 설계 원칙:
 
-- **단일 스파이크는 알림 제외:** `for: 5m` 설정으로 5분 이상 지속될 때만 발송
-- **에러율 기준 설정:** 에러 1건이 아니라 에러율 5% 이상 지속 5분
-- **RPC 지연 감지:** `jackpotchain_rpc_duration_seconds` p95 > 3초 지속 2분 (노드 문제 신호)
+- **단일 스파이크는 알림 제외:** 조건이 일정 시간 지속될 때만 발송 (`for: 2m` 등)
+- **에러율 기준 설정:** 에러 1건이 아니라 에러율 1% 이상 지속 1분 → `[CRITICAL]` 발송
+- **RPC 지연 감지:** `jackpotchain_rpc_duration_seconds` p95 > 3초 지속 2분 → `[WARN]` 발송
+- **알림 채널:** Discord Webhook (`monitoring/grafana/provisioning/alerting/contact_points.yml`에 구성됨)
 
 이 프로젝트의 `monitoring/grafana/provisioning/alerting/rules.yml`에 다음 세 가지 규칙이 코드로 관리된다:
-1. HTTP 5xx 에러율 지속 알림
-2. RPC 호출 p95 지연 알림
-3. HikariCP 커넥션 대기 지속 알림
+1. **[WARN]** RPC p95 응답 시간 > 3초 지속 2분
+2. **[CRITICAL]** HTTP 5xx 에러율 > 1% 지속 1분
+3. **[CRITICAL]** JackpotChain 노드 연결 끊김 — RPC error/http_error 비율 > 0.1/s 지속 2분
 
 ---
 
@@ -275,7 +404,11 @@ Grafana 알림 규칙 설계 원칙:
 
 **Prometheus는 장기 보관에 부적합하다:** 기본 15일 보관. 1년 치 트렌드를 보려면 Thanos/Cortex/VictoriaMetrics 같은 원격 스토리지가 필요하다.
 
-**cAdvisor scrape job 누락:** 현재 `prometheus.yml`에는 Spring Boot scrape job만 있고 cAdvisor job이 없다. cAdvisor가 Docker Compose에 포함되어 있지만 Prometheus가 수집하려면 `job_name: cadvisor` job을 추가해야 한다.
+**cAdvisor scrape job 누락:** `docker-compose.monitoring.yml`에 cAdvisor 컨테이너(포트 8088)가 포함되어 있지만, `prometheus.yml`에는 Spring Boot scrape job만 있고 cAdvisor job이 없다. Prometheus가 cAdvisor 메트릭을 실제로 수집하려면 `job_name: cadvisor` scrape config를 추가해야 한다.
+
+**미구현 커스텀 메트릭:** 현재 커스텀 계측은 RPC 호출(`jackpotchain.rpc.duration`)에만 적용되어 있다. 당초 목표했던 다음 메트릭은 구현되어 있지 않다: RabbitMQ 큐 적체량, Redis 캐시 hit/miss 비율, 개별 DB 쿼리 시간, 블록 높이 갱신 지연, Commit/Claim 성공률. 이 중 HikariCP 커넥션 지표(pending, active, idle)는 Micrometer 자동 계측으로 확인할 수 있다.
+
+**알림 미구현 항목:** 큐 적체 임계치 초과, 배포 실패, TLS 인증서 만료 임박 알림은 현재 rules.yml에 없다. HTTP API의 p95/p99 급증에 대한 알림도 없다(RPC p95 알림만 존재).
 
 **메트릭은 집계 데이터다:** p95=500ms는 "요청 중 95%가 500ms 이하"이지, 어떤 요청이 왜 느렸는지는 로그를 봐야 한다. 메트릭으로 "어디가 문제인가"를 파악하고, 로그로 "왜 문제인가"를 확인하는 두 관점의 조합이 필수다.
 

@@ -170,29 +170,34 @@ BusinessEventLogger.info(LoggingEventType.LOTTO_COMMIT_SUBMITTED, "lotto commit 
 ## 전체 파이프라인 — stdout에서 Grafana까지
 
 ```
-Spring Boot (prod 프로파일)
-  LogstashEncoder → JSON 한 줄 → stdout
+Spring Boot
+LogstashEncoder가 로그를 JSON 한 줄로 직렬화한다.
+ConsoleAppender를 통해 stdout으로 출력한다.
           │
           ▼
-Docker 컨테이너 stdout
-  /var/lib/docker/containers/{id}/{id}-json.log
+stdout
+프로세스의 표준 출력 스트림이다.
+Docker가 이 출력을 자동으로 컨테이너 로그 파일에 저장한다.
           │
-          │  Promtail이 5초마다 docker_sd_configs로 갱신
           ▼
-Promtail 수집 에이전트
-  JSON 파이프라인:
-    level, eventType → Loki 라벨 (인덱스)
-    traceId, requestId, walletAddress, txId → 본문 필드만
+Docker 로그 파일
+/var/lib/docker/containers/{id}/{id}-json.log 경로에 기록된다.
+Promtail이 읽어갈 수 있도록 로그를 파일 형태로 보관한다.
           │
-          │  HTTP POST /loki/api/v1/push
           ▼
-Loki 저장소
-  라벨 인덱스: container, service, level, eventType
-  본문: 압축 보관
+Promtail
+docker_sd_configs로 실행 중인 컨테이너를 자동 발견해 로그 파일을 읽는다.
+JSON 파이프라인으로 level, eventType을 라벨로 추출한 뒤 Loki에 HTTP POST로 push한다.
           │
-          │  Grafana LogQL 쿼리
           ▼
-Grafana 대시보드 / Explore
+Loki
+라벨 조합별로 스트림을 생성하고 인덱스로 관리한다.
+로그 본문은 압축 보관하며 Grafana의 LogQL 쿼리를 기다린다.
+          │
+          ▼
+Grafana
+LogQL 쿼리를 Loki에 보내 로그를 pull해온다.
+대시보드나 Explore 화면에 조회 결과를 시각화한다.
 ```
 
 ---
@@ -290,6 +295,109 @@ sum by (eventType) (
 
 ---
 
+## Loki Explore 수동 조회 — 실제 사용 방법
+
+Grafana 대시보드의 메트릭 패널이 "수치적 이상"을 감지한다면, Loki Explore는 "왜 그 이상이 발생했는가"를 파고드는 공간이다. 운영 중 문제가 생기면 다음 순서로 접근한다.
+
+```
+Grafana 메트릭 패널에서 이상 감지
+    → Explore에서 해당 시간대 LogQL로 원인 파악
+    → traceId로 특정 요청의 전체 흐름 추적
+```
+
+### 접속
+
+```
+http://[서버IP]:3002
+→ 왼쪽 사이드바 나침반 아이콘(Explore) 클릭
+→ 상단 datasource 드롭다운에서 "Loki" 선택
+→ 쿼리 입력창에 LogQL 작성 후 우측 상단 "Run query"
+```
+
+시간 범위는 우측 상단 시간 선택기에서 조정한다. 이상 발생 시각을 알면 해당 구간을 직접 지정하는 것이 빠르다.
+
+---
+
+### 상황별 조회 쿼리
+
+**① 에러가 났다 — 어느 요청인지 찾기**
+
+```logql
+{container=~"jc-backend.*"} | json | level="ERROR"
+```
+
+에러 로그 목록에서 `traceId` 값을 확인한다.
+
+---
+
+**② 특정 요청의 전체 흐름 추적**
+
+```logql
+{container=~"jc-backend.*"} | json | traceId="9a7c4d7b"
+```
+
+프론트에서 에러가 났을 때 응답 헤더 `X-Request-Id` 값을 그대로 넣으면 된다. Filter → Service → Repository → RPC 호출까지 해당 요청이 남긴 로그 전체를 시간순으로 볼 수 있다.
+
+---
+
+**③ RPC 실패 원인 파악**
+
+```logql
+{container=~"jc-backend.*"} | json | eventType="JACKPOTCHAIN_RPC_FAILURE"
+```
+
+`rpcMethod`, `rpcEndpoint`, `latencyMs` 필드로 어떤 RPC 메서드가 왜 실패했는지 확인할 수 있다.
+
+---
+
+**④ Lotto Commit / Claim 흐름 확인**
+
+```logql
+{container=~"jc-backend.*"} | json | eventType="LOTTO_COMMIT_SUBMITTED"
+```
+
+```logql
+{container=~"jc-backend.*"} | json | eventType="LOTTO_CLAIM_SUBMITTED"
+```
+
+`walletAddress`, `txId` 필드로 어떤 지갑의 어떤 트랜잭션인지 특정할 수 있다.
+
+---
+
+**⑤ 특정 지갑 주소의 활동 전체 보기**
+
+```logql
+{container=~"jc-backend.*"} | json | walletAddress="jack1abc..."
+```
+
+지갑 주소는 라벨이 아니므로 본문 전체를 스캔한다. 인덱스 필터(`{container=~"jc-backend.*"}`)를 앞에 두어 스캔 범위를 좁히는 것이 중요하다.
+
+---
+
+**⑥ 최근 N분간 에러 빈도 확인**
+
+```logql
+count_over_time(
+  {container=~"jc-backend.*"} | json | level="ERROR" [5m]
+)
+```
+
+Explore의 "Metrics" 탭에서 시계열 그래프로 볼 수 있다.
+
+---
+
+### 효율적인 조회 순서
+
+```
+1. {container=~"jc-backend.*"} 로 컨테이너 범위 좁히기  ← 인덱스 사용
+2. | json | level="ERROR"  or  eventType="..."          ← 인덱스 사용
+3. | traceId="..."  or  walletAddress="..."             ← 본문 스캔 (범위 좁힌 후)
+```
+
+앞 단계에서 범위를 좁힐수록 본문 스캔 대상이 줄어 쿼리가 빨라진다. `traceId`나 `walletAddress`만 단독으로 쓰면 전체 로그를 스캔하므로 느리다.
+
+---
+
 ## 한계와 트레이드오프
 
 **Promtail은 Push, Prometheus는 Pull:** 로그와 메트릭의 수집 방향이 반대다. Promtail은 로그를 Loki에 밀어 넣고, Prometheus는 애플리케이션에서 메트릭을 긁어온다. 이 차이는 로그가 실시간 스트림이고 메트릭은 주기적 스냅샷이라는 특성에서 온다.
@@ -299,6 +407,12 @@ sum by (eventType) (
 **JSON 구조를 바꾸면 대시보드가 깨진다:** `LogstashEncoder`가 출력하는 JSON 필드명을 바꾸거나 제거하면 Promtail 파이프라인의 `expressions` 키가 추출에 실패하고, Loki 라벨이 사라지고, Grafana 대시보드 쿼리가 빈 결과를 반환한다. 로그 포맷은 수집 파이프라인과의 계약이다.
 
 **MDC는 비동기 경계를 넘지 못한다:** `CompletableFuture`, `@Async` 메서드에서는 MDC가 전파되지 않아 `traceId`가 빠진 로그가 생긴다. 해당 코드에서는 수동 MDC 복원이 필요하다.
+
+**요청 시작/종료 명시 로그 없음:** `RequestLoggingFilter`는 요청마다 MDC 컨텍스트(traceId, requestId, method, URI)를 설정하지만, "request started" 또는 "request completed" 메시지를 명시적으로 찍지는 않는다. 요청 경계를 로그로 추적하려면 HTTP 응답 코드·소요 시간을 포함한 access log 라인을 `filterChain.doFilter()` 전후에 추가해야 한다.
+
+**큐 소비 실패 로그 없음:** `BlockSyncListener`의 소비 실패는 Spring AMQP가 자동으로 DLQ(`block.sync.queue.dlq`)로 라우팅하지만, 이 실패 이벤트를 `BusinessEventLogger`로 남기는 코드는 없다. Loki에서 큐 소비 실패를 추적하려면 `@RabbitListener` 예외 처리에 로그를 추가해야 한다.
+
+**Nginx 로그 전용 파싱 없음:** Promtail의 `docker_sd_configs`는 모든 컨테이너 stdout을 수집하므로 Nginx 컨테이너 로그도 Loki에 들어온다. 그러나 Nginx access log 포맷(`$remote_addr - $request ...`)에 대한 별도 파이프라인이 없어 `level`, `eventType` 라벨 없이 raw 텍스트로만 저장된다.
 
 ---
 
