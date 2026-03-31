@@ -1,7 +1,7 @@
 # Redis — JackpotChain 캐시 전략과 임시 저장소
 
-> 작성일: 2026-03-26 / 최종 수정: 2026-03-30
-> 기준: `docker-compose.local.yml`, `docker-compose.prod.yml`, `application.yml`, `CacheConfig.java`, `RedisAuthChallengeRepository.java`, `JackpotChainHttpRpcClient.java`, `BlockchainQueryService.java`
+> 작성일: 2026-03-26 / 최종 수정: 2026-03-31
+> 기준: `docker-compose.local.yml`, `docker-compose.prod.yml`, `application.yml`, `CacheConfig.java`, `RedisAuthChallengeRepository.java`, `JackpotChainHttpRpcClient.java`, `BlockchainQueryService.java`, `LottoService.java`, `BlockSyncListener.java`
 
 ---
 
@@ -193,12 +193,38 @@ TTL을 하나로 통일하지 않는 이유는 데이터마다 "얼마나 낡아
 
 ### 현재 구현된 TTL
 
-| 캐시 이름 | 키 | 적용 TTL | 근거 |
-|----------|-----|---------|------|
-| `blockHash` | 블록 높이(long) | **10분** | 한 번 확정된 블록의 해시는 절대 변하지 않음 |
-| `block` | 블록 해시(string) | **10분** | 블록 내용 또한 불변. 10분은 사실상 "영구"에 가까움 |
-| `dashboard` | limit 파라미터(int) | **3초** | 블록 높이·피어 수 등 실시간성 요구 데이터 포함 |
-| `auth:challenge:*` | UUID | **300초(5분)** | 인증 챌린지는 발급 후 5분 내 서명하지 않으면 만료 |
+| 캐시 이름 | 키 | 적용 TTL | 무효화 방식 | 근거 |
+|----------|-----|---------|------------|------|
+| `blockHash` | 블록 높이(long) | **10분** | TTL-only | 한 번 확정된 블록의 해시는 절대 변하지 않음 |
+| `block` | 블록 해시(string) | **10분** | TTL-only | 블록 내용 또한 불변. 10분은 사실상 "영구"에 가까움 |
+| `dashboard` | limit 파라미터(int) | **3초** | TTL-only | 블록 높이·피어 수 등 실시간성 요구 데이터 포함 |
+| `lotto-overview` | walletAddress(string) | **45초** | TTL-only | 잭팟풀·통계는 블록 주기(30~60초) 중간값 stale 허용 |
+| `wallet-balance` | walletAddress(string) | **60초** | **새 블록 이벤트 evict** | 지갑 잔액은 블록 채굴 확정 시 변경 → 이벤트 기반 무효화 |
+| `auth:challenge:*` | UUID | **300초(5분)** | 인증 성공 즉시 수동 delete | 인증 챌린지는 발급 후 5분 내 서명하지 않으면 만료 |
+
+### TTL-only vs. 이벤트 기반 무효화 선택 기준
+
+**TTL-only**를 선택하는 경우:
+- 데이터가 불변이거나 stale이 비즈니스 임팩트가 없는 경우 (`blockHash`, `block`, `lotto-overview`)
+- 변화 주기가 TTL과 비슷해 만료 후 자연스럽게 갱신되는 경우 (`dashboard` 3초)
+
+**이벤트 기반 evict**를 선택하는 경우:
+- 데이터가 특정 이벤트(블록 채굴 확정)에 의해 변경되고, 사용자가 즉시 최신값을 봐야 하는 경우 (`wallet-balance`)
+- 변화 시점을 시스템이 명확히 알 수 있는 경우
+
+### commit/claim 직후 evict를 적용하지 않는 이유
+
+```
+commit TX 제출 (RPC)
+    │
+    ▼
+blockchain node mempool (대기 중)
+    │   블록 미채굴 상태
+    ▼
+getBalances(addr) RPC → 여전히 이전 잔액 반환
+```
+
+commit/claim TX는 블록 채굴 후에야 체인에 확정된다. 제출 직후 캐시를 비워도 RPC는 동일한 이전 잔액을 반환하므로 evict 비용만 발생하고 신선도 개선은 없다. 잔액이 실제로 바뀌는 시점(블록 확정)에 이벤트 기반 evict를 적용하는 것이 올바른 설계다.
 
 TTL이 너무 짧으면: 캐시 미스가 자주 발생해 RPC 부하가 줄지 않는다.
 TTL이 너무 길면: 블록이 새로 생성됐어도 낡은 데이터를 계속 제공한다(stale data).
@@ -325,6 +351,57 @@ Redis가 만능은 아니다. 아래 케이스에는 적합하지 않다.
 | 강한 일관성이 필요한 트랜잭션 | Redis 트랜잭션(MULTI/EXEC)은 DB 수준의 ACID를 보장하지 않는다 |
 
 지갑 잔액, 트랜잭션 내역 같은 데이터는 PostgreSQL에 있어야 한다. Redis는 "빠른 임시 저장소"로만 사용한다.
+
+---
+
+## 10. 이벤트 기반 캐시 무효화(@CacheEvict) — 새 블록 수신 패턴
+
+TTL-only 전략은 "언제 바뀌는지 모르는" 데이터에 적합하다. 반면 블록 채굴 확정처럼 **변화 시점을 시스템이 아는** 경우에는 이벤트 기반 evict가 더 정확하다.
+
+### 지갑 잔액(wallet-balance) evict 흐름
+
+```
+blockchain node
+    │ node.block.created 이벤트 publish
+    ▼
+RabbitMQ (block.sync.queue)
+    │
+    ▼
+BlockSyncListener.onBlockCreated()   ← @CacheEvict(allEntries=true)
+    │
+    ├── wallet-balance 전체 삭제 (Redis에서 해당 캐시 prefix 키 모두 삭제)
+    └── syncToTip() 호출
+```
+
+```java
+// BlockSyncListener.java
+@CacheEvict(value = "wallet-balance", allEntries = true)
+@RabbitListener(queues = RabbitMQConfig.QUEUE_BLOCK_SYNC, containerFactory = "blockSyncContainerFactory")
+public void onBlockCreated(Message message) {
+    // wallet-balance 캐시 전체 무효화 → 다음 조회 시 RPC 재호출로 최신 잔액 캐싱
+    syncService.syncToTip();
+}
+```
+
+### allEntries=true 선택 이유
+
+블록 내 TX가 어떤 주소의 잔액을 변경했는지 블록 수신 시점에 알 수 없다. 채굴 보상, 로또 보상, 일반 전송 등이 복수 주소에 영향을 준다. 특정 키만 evict하면 영향받지 않은 주소 캐시를 불필요하게 삭제하지 않는 장점이 있지만, 영향받은 주소를 추출하는 로직이 추가로 필요하다. 현재 접속 규모(수십 명)에서 전체 삭제 후 재조회 비용은 허용 가능하다.
+
+### lotto-overview는 TTL-only로 두는 이유
+
+잭팟풀과 로또 통계는 블록 채굴마다 변하지만 최대 45초 stale을 허용할 수 있다. 사용자는 잭팟풀이 10초 늦게 업데이트돼도 서비스 이용에 지장이 없다. TTL-only로 단순하게 유지하고, 지갑 잔액처럼 즉시 최신값이 필요한 데이터만 이벤트 기반 evict를 적용한다.
+
+### 면접 Q&A 추가
+
+**Q. @CacheEvict allEntries=true와 key 기반 evict의 차이는? 이 프로젝트에서 allEntries=true를 선택한 이유는?**
+
+key 기반 evict는 특정 키만 삭제하므로 다른 주소의 캐시를 유지할 수 있다. 반면 allEntries=true는 해당 캐시 이름 아래 모든 키를 삭제한다.
+
+이 프로젝트에서 allEntries=true를 선택한 이유는 블록 수신 시점에 "어떤 주소의 잔액이 바뀌었는가"를 알 방법이 없기 때문이다. 블록 내 TX를 파싱해 영향받는 주소를 추출하는 로직을 추가할 수 있지만, 현재 규모에서 그 복잡도는 정당화되지 않는다. 접속 사용자 수십 명 기준으로 전체 삭제 후 재조회 RPC가 발생해도 수십 회에 불과하다.
+
+**Q. commit/claim 직후 캐시를 비우지 않는 이유는?**
+
+commit/claim TX는 블록에 포함되기 전까지 mempool 대기 상태다. 이 상태에서 getBalances RPC를 호출하면 블록체인 노드는 여전히 이전 잔액을 반환한다. 캐시를 비워 RPC를 다시 호출해도 사용자에게 보이는 값은 변하지 않는다. 비용만 발생하고 신선도 개선이 없으므로 evict를 적용하지 않는다. 잔액이 실제로 반영되는 시점(블록 확정)에 BlockSyncListener가 evict를 수행한다.
 
 ---
 

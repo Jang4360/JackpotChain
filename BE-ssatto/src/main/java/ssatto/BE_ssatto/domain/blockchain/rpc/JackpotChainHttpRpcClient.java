@@ -153,9 +153,17 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
     /**
      * 주소 기준 JACK/POT 잔액을 조회한다.
      *
+     * <p>[캐시 정책 — wallet-balance]
+     * <ul>
+     *   <li>TTL: 60초 (RabbitMQ 장애 시 fallback. 정상 경로는 BlockSyncListener evict)</li>
+     *   <li>evict: BlockSyncListener.onBlockCreated — 새 블록 확정 시 allEntries=true 전체 무효화</li>
+     *   <li>잔액은 블록 채굴 확정 후 체인에 반영되므로, commit/claim 직후 evict는 적용하지 않는다</li>
+     * </ul>
+     *
      * @param address 지갑 주소
      * @return 잔액 정보
      */
+    @Cacheable(value = "wallet-balance", key = "#address")
     @Override
     public JackpotChainBalances getBalances(String address) {
         JsonNode resultNode = invokeRead("getbalances", List.of(address));

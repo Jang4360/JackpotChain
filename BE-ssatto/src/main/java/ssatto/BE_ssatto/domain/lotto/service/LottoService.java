@@ -2,12 +2,14 @@ package ssatto.BE_ssatto.domain.lotto.service;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 import java.util.concurrent.TimeUnit;
+
 import ssatto.BE_ssatto.domain.auth.exception.AuthForbiddenException;
 import ssatto.BE_ssatto.domain.auth.util.WalletAuthCrypto;
 import ssatto.BE_ssatto.domain.blockchain.rpc.JackpotChainBalances;
@@ -73,10 +75,19 @@ public class LottoService {
     /**
      * 인증 지갑 주체와 요청 지갑 주소를 함께 검증한 뒤 로또 개요를 조회한다.
      *
+     * <p>[캐시 정책 — lotto-overview]
+     * <ul>
+     *   <li>TTL: 45초 (블록 주기 30~60초 중간값, TTL-only 전략)</li>
+     *   <li>evict 없음: commit/claim TX는 mempool 대기라 RPC 재조회해도 이전 잔액 반환 → evict 실효 없음</li>
+     *   <li>잔액({@code getBalances})은 별도 wallet-balance 캐시에서 관리되며 새 블록 이벤트로 evict</li>
+     *   <li>잭팟풀·통계는 최대 45초 stale 허용 — 비즈니스 임팩트 없음</li>
+     * </ul>
+     *
      * @param authenticatedWalletAddress 인증된 지갑 주소
      * @param address 요청 지갑 주소
      * @return 로또 통합 응답
      */
+    @Cacheable(value = "lotto-overview", key = "#address")
     @Transactional(readOnly = true)
     public LottoOverviewResponse getOverview(String authenticatedWalletAddress, String address) {
         validateAddress(address);
@@ -106,22 +117,36 @@ public class LottoService {
         return commit(request.fromAddress(), request);
     }
 
-    /**
+     /**
      * 인증 지갑 주체와 요청 지갑 주소를 함께 검증한 뒤 서명된 로또 참여 트랜잭션을 제출한다.
+     *
+     * <p>[멱등키 정책]
+     * <ul>
+     *   <li>{@code idempotencyKey}를 우선 사용한다. null/blank 시
+     *       {@code signedTxHex} 앞 16자를 fallback 키로 사용한다.</li>
+     *   <li>Redis TTL 24시간, 동일 키 재제출 시 기존 txId 반환.</li>
+     * </ul>
      *
      * @param authenticatedWalletAddress 인증된 지갑 주소
      * @param request 로또 참여 요청
      * @return 제출된 트랜잭션 해시
      */
+    @Transactional
     public String commit(String authenticatedWalletAddress, LottoCommitRequest request) {
         validateWalletSubject(authenticatedWalletAddress, request.fromAddress());
         validateCommitRequest(request);
 
+        // idempotencyKey null/blank 시 signedTxHex 앞 16자 사용 (NPE 방지)
+        String idemKeySuffix = StringUtils.hasText(request.idempotencyKey())
+            ? request.idempotencyKey()
+            : request.signedTxHex().substring(0, Math.min(16, request.signedTxHex().length()));
+        String idemKey = IDEM_PREFIX + idemKeySuffix;
+
         // 멱등키 중복 확인 — 동일 키로 이미 처리된 경우 기존 txId 반환
-        String idemKey = IDEM_PREFIX + request.idempotencyKey();
         String existingTxId = redisTemplate.opsForValue().get(idemKey);
         if (existingTxId != null) {
-            log.info("lotto commit duplicate request detected, returning cached txId. idempotencyKey={}", request.idempotencyKey());
+            log.info("lotto commit duplicate request detected, returning cached txId. idemKeySuffix={}",
+                idemKeySuffix);
             return existingTxId;
         }
 
@@ -142,6 +167,13 @@ public class LottoService {
     /**
      * 서명된 로또 보상 수령 트랜잭션을 제출한다.
      *
+     * <p>[멱등키 정책]
+     * <ul>
+     *   <li>{@code commitHash}를 멱등키로 사용한다. claim은 commitHash당 1회만 가능하므로
+     *       commitHash가 자연스러운 멱등키다.</li>
+     *   <li>Redis TTL 24시간, 동일 commitHash 재제출 시 기존 claimTxId 반환.</li>
+     * </ul>
+     *
      * @param authenticatedWalletAddress 인증된 지갑 주소
      * @param request 클레임 요청
      * @return 클레임 응답
@@ -155,6 +187,20 @@ public class LottoService {
             throw new InvalidLottoRequestException();
         }
 
+        // 멱등키 중복 확인 — commitHash 기준 1회만 RPC 제출
+        String claimIdemKey = IDEM_PREFIX + "claim:" + request.commitHash();
+        String existingClaimTxId = redisTemplate.opsForValue().get(claimIdemKey);
+        if (existingClaimTxId != null) {
+            log.info("lotto claim duplicate request detected, returning cached claimTxId. commitHash={}",
+                request.commitHash());
+            LottoEntry entry = lottoEntryRepository.findByCommitTransactionTxId(request.commitHash())
+                .orElseThrow(LottoEntryNotFoundException::new);
+            Long currentHeight = jackpotChainRpcClient.getBlockCount();
+            String status = resolveResultStatus(entry, currentHeight);
+            Long rewardJack = resolveRewardJack(status, entry.getMatchCount(), entry.getRewardJack());
+            return new LottoClaimResponse(existingClaimTxId, entry.getMatchCount(), rewardJack, LocalDateTime.now());
+        }
+
         LottoEntry entry = lottoEntryRepository.findByCommitTransactionTxId(request.commitHash())
             .orElseThrow(LottoEntryNotFoundException::new);
         validateWalletSubject(authenticatedWalletAddress, entry.getWallet().getAddress());
@@ -165,7 +211,17 @@ public class LottoService {
             throw new InvalidLottoRequestException();
         }
 
-        String claimTxId = jackpotChainRpcClient.sendRawTransaction(request.signedTxHex());
+        String claimTxId;
+        try {
+            claimTxId = jackpotChainRpcClient.sendRawTransaction(request.signedTxHex());
+        } catch (Exception e) {
+            log.error("lotto claim rpc failed. commitHash={} fromAddress={}",
+                request.commitHash(), request.fromAddress());
+            throw e;
+        }
+
+        redisTemplate.opsForValue().set(claimIdemKey, claimTxId, IDEM_TTL_HOURS, TimeUnit.HOURS);
+
         LocalDateTime claimedAt = LocalDateTime.now();
         Long rewardJack = resolveRewardJack(status, entry.getMatchCount(), entry.getRewardJack());
 

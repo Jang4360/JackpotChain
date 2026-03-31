@@ -304,15 +304,69 @@ Micrometer는 JVM 내부(힙, 스레드, HTTP)를 측정한다. 컨테이너 자
 
 cAdvisor의 핵심 가치는 Micrometer와의 관점 분리다. "API 응답이 느리다"는 현상이 있을 때 두 가지 원인이 가능하다. 하나는 애플리케이션 코드 문제(GC 과다, DB 쿼리 느림, RPC 느림)이고, 다른 하나는 컨테이너 자원 한계(CPU throttle, 메모리 부족으로 스왑 발생)다. Micrometer만 보면 첫 번째만 확인 가능하다. cAdvisor를 추가하면 두 번째 원인도 빠르게 확인할 수 있다.
 
-주요 cAdvisor 메트릭:
+### 컨테이너 구성 (EC2 단일 호스트)
 
-| 메트릭 | 의미 |
-|--------|------|
-| `container_cpu_usage_seconds_total` | 컨테이너 누적 CPU 사용량 |
-| `container_memory_usage_bytes` | 컨테이너 현재 메모리 사용량 |
-| `container_memory_working_set_bytes` | 페이지 캐시 제외 실제 메모리 |
-| `container_network_receive_bytes_total` | 수신 바이트 누적 |
-| `container_network_transmit_bytes_total` | 송신 바이트 누적 |
+dev/prod가 동일 EC2 서버에서 도커 네트워크로만 분리되므로, cAdvisor 1개가 서버 위의 모든 컨테이너를 커버한다.
+
+```yaml
+# docker-compose.monitoring.yml
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:latest
+    container_name: jc-cadvisor
+    privileged: true                         # cgroup / namespace 접근 필요
+    networks:
+      - monitoring-net
+    ports:
+      - "127.0.0.1:8088:8080"               # localhost에서만 접근 (보안)
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+    command:
+      - '--housekeeping_interval=30s'        # 기본 1s → 30s 완화 (메트릭 수 구체적)
+      - '--docker_only=true'                 # 호스트 프로세스 제외 Docker 컨테이너만 수집
+```
+
+### Prometheus scrape 연결
+
+```yaml
+# monitoring/prometheus/prometheus.yml
+  - job_name: 'cadvisor'
+    scrape_interval: 30s
+    static_configs:
+      - targets: ['jc-cadvisor:8080']        # 컨테이너 내부 포트 (:8088 아님)
+        labels:
+          env: prod
+```
+
+> **포트 주의**: Prometheus는 컨테이너 이름 + 내부 포트(`:8080`)로 접근한다. 외부 노출 포트 8088은 운영자 직접 확인용이다.
+
+### 주요 cAdvisor 메트릭
+
+| 메트릭 | 타입 | 의미 |
+|--------|------|---------|
+| `container_cpu_usage_seconds_total` | Counter | 컨테이너 누적 CPU 사용량 — `rate()`로 현재 사용률 계산 |
+| `container_memory_usage_bytes` | Gauge | 컨테이너 현재 메모리 사용량 (페이지 캐시 포함) |
+| `container_memory_working_set_bytes` | Gauge | 페이지 캐시 제외 실제 메모리 — OOM 유발 확인에 적합 |
+| `container_network_receive_bytes_total` | Counter | 네트워크 수신 바이트 누적 |
+| `container_network_transmit_bytes_total` | Counter | 네트워크 송신 바이트 누적 |
+| `container_fs_reads_bytes_total` | Counter | 디스크 읽기 누적 |
+
+### 주요 PromQL 쿼리
+
+```promql
+# 컨테이너별 CPU 사용률 (%)
+rate(container_cpu_usage_seconds_total{name=~"jc-.*"}[1m]) * 100
+
+# 컨테이너 메모리 사용량 (MB)
+container_memory_working_set_bytes{name=~"jc-.*"} / 1024 / 1024
+
+# 컨테이너 네트워크 수신 속도 (KB/s)
+rate(container_network_receive_bytes_total{name=~"jc-.*"}[1m]) / 1024
+```
+
+> `name=~"jc-.*"` 필터: 컨테이너 이름이 `jc-`로 시작하는 서비스 컨테이너만 필터. 인프라 컨테이너(jc-prometheus, jc-cadvisor 등)도 포함.
 
 Spring Boot 컨테이너가 죽어있어도 cAdvisor는 계속 동작하므로, 컨테이너가 죽기 직전까지의 자원 사용 추이를 볼 수 있다.
 
@@ -404,8 +458,6 @@ Grafana 알림 규칙 설계 원칙:
 
 **Prometheus는 장기 보관에 부적합하다:** 기본 15일 보관. 1년 치 트렌드를 보려면 Thanos/Cortex/VictoriaMetrics 같은 원격 스토리지가 필요하다.
 
-**cAdvisor scrape job 누락:** `docker-compose.monitoring.yml`에 cAdvisor 컨테이너(포트 8088)가 포함되어 있지만, `prometheus.yml`에는 Spring Boot scrape job만 있고 cAdvisor job이 없다. Prometheus가 cAdvisor 메트릭을 실제로 수집하려면 `job_name: cadvisor` scrape config를 추가해야 한다.
-
 **미구현 커스텀 메트릭:** 현재 커스텀 계측은 RPC 호출(`jackpotchain.rpc.duration`)에만 적용되어 있다. 당초 목표했던 다음 메트릭은 구현되어 있지 않다: RabbitMQ 큐 적체량, Redis 캐시 hit/miss 비율, 개별 DB 쿼리 시간, 블록 높이 갱신 지연, Commit/Claim 성공률. 이 중 HikariCP 커넥션 지표(pending, active, idle)는 Micrometer 자동 계측으로 확인할 수 있다.
 
 **알림 미구현 항목:** 큐 적체 임계치 초과, 배포 실패, TLS 인증서 만료 임박 알림은 현재 rules.yml에 없다. HTTP API의 p95/p99 급증에 대한 알림도 없다(RPC p95 알림만 존재).
@@ -457,3 +509,12 @@ Grafana 알림은 PromQL 쿼리 결과가 임계치를 초과할 때 발송된�
 로그 기반 알림(Loki 기반)은 특정 로그 패턴이 나타날 때 반응한다. "JACKPOTCHAIN_RPC_FAILURE 로그가 1분에 10번 이상 나타나면 알림"처럼 이벤트 발생 기반이다. 한 번의 특정 에러 이벤트에 즉시 반응해야 할 때 적합하다.
 
 상호 보완적으로 사용하는 것이 좋다. "API 응답이 전반적으로 느려졌다"는 메트릭 기반 알림이 더 적합하고, "특정 이상 이벤트(예: 알 수 없는 예외)가 발생했다"는 로그 기반 알림이 더 빠르다.
+---
+
+## 2026-03-31 구현 반영 메모
+
+- 운영 EC2는 `docker-compose.monitoring.yml`과 `docker-compose.dev.yml`이 같은 Docker 호스트를 공유한다.
+- 그래서 cAdvisor는 `docker-compose.monitoring.yml`의 `jc-cadvisor` 1개만 유지한다.
+- `docker-compose.dev.yml`에는 cAdvisor를 추가하지 않는다. 단일 호스트에서 cAdvisor는 모든 `jc-*` 컨테이너 메타데이터를 이미 수집한다.
+- Prometheus도 `monitoring/prometheus/prometheus.yml`의 `cadvisor` scrape job 하나만 유지하면 충분하다.
+- 로컬 검증용 `docker-compose.local.yml`의 `jc-cadvisor-local`은 운영 구조와 별개인 개발 편의 구성이다.

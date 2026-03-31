@@ -75,12 +75,16 @@ services:
     image: gcr.io/cadvisor/cadvisor:latest
     container_name: jc-cadvisor
     restart: unless-stopped
+    privileged: true
     networks:
       - monitoring-net
     ports:
-      - "8088:8080"
+      - "127.0.0.1:8088:8080"
     volumes:
       - /:/rootfs:ro
       - /var/run:/var/run:ro
       - /sys:/sys:ro
       - /var/lib/docker:/var/lib/docker:ro
+    command:
+      - '--housekeeping_interval=30s'
+      - '--docker_only=true'

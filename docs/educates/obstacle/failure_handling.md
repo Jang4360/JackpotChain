@@ -160,24 +160,192 @@ private String getFromCacheOrThrow(String method, RuntimeException original) {
 
 ## 멱등키 — 쓰기성 RPC 중복 제출 방지
 
-CB가 열려 있을 때 사용자가 로또 참여 버튼을 두 번 누르거나, 네트워크 장애 후 재시도하면 동일 트랜잭션이 두 번 제출될 수 있다. 재시도 금지만으로는 클라이언트 측 중복 요청을 막을 수 없다.
+### 왜 멱등성이 필요한가
 
-클라이언트가 요청마다 UUID를 생성해 `idempotencyKey`로 전달하고, 서버는 Redis에서 이미 처리된 키인지 확인한다.
+HTTP는 신뢰할 수 없는 전송 계층이다. 다음 시나리오에서 동일 요청이 두 번 도달할 수 있다.
+
+- **네트워크 타임아웃**: FE가 응답을 받지 못하고 재시도 버튼을 누른다.
+- **Circuit Breaker 복구 직후**: CB가 OPEN → HALF-OPEN 전환 후 기존 pending 요청과 새 요청이 동시에 들어온다.
+- **사용자 실수**: 로또 참여 버튼을 두 번 빠르게 누른다.
+- **RabbitMQ At-Least-Once**: 동일 메시지가 Consumer에 두 번 전달된다.
+
+블록체인 트랜잭션은 되돌릴 수 없다. 이중 제출(double-spend)은 사용자 자산에 영향을 주는 회복 불가 오류다. 따라서 **서버가 중복 요청을 검출해 첫 번째 처리 결과를 그대로 반환**하는 멱등성 보장이 필수다.
+
+---
+
+### 프로젝트의 멱등성 구현 지점 전체 정리
+
+| 위치 | 멱등키 | 저장소 | TTL | 중복 시 동작 |
+|------|--------|--------|-----|-------------|
+| `LottoService.commit()` | `lotto:idem:{idempotencyKey}` (fallback: `signedTxHex` 앞 16자) | Redis | 24시간 | 기존 `txId` 반환, RPC 재호출 없음 |
+| `LottoService.claim()` | `lotto:idem:claim:{commitHash}` | Redis | 24시간 | 기존 `claimTxId`로 응답 재구성 반환 |
+| `AuthService.verifyChallenge()` | `challengeId` + `used` 플래그 | Redis (AuthChallenge) | `authChallengeTtlSeconds` | 401 또는 challenge not found |
+| `BlockchainReadModelSyncService.syncToTip()` | `block.height` DB unique constraint | PostgreSQL | 영구 (constraint) | 예외 catch → warn 로그 후 skip |
+| `WalletService.createWallet()` | `wallet.address` DB unique constraint | PostgreSQL | 영구 (constraint) | 기존 지갑 반환 (멱등 생성) |
+
+---
+
+### 1. Lotto commit — Redis 기반 멱등키
+
+**구현 위치**: `LottoService.commit()`
+
+**왜 필요한가**: `sendRawTransaction()`은 블록체인 노드 mempool에 TX를 제출한다. 동일 TX를 두 번 제출하면 노드가 거부하더라도 불필요한 RPC 호출과 오류 로그가 남는다. CB OPEN 상태에서 FE가 재시도하면 문제가 커진다.
 
 ```java
-// LottoService.commit()
-String idemKey = "lotto:idem:" + request.idempotencyKey();
-String existingTxId = redisTemplate.opsForValue().get(idemKey);
-if (existingTxId != null) {
-    // 이미 처리된 요청 → 기존 txId 반환 (RPC 재호출 없음)
-    return existingTxId;
-}
+// LottoService.java
 
-String txId = jackpotChainRpcClient.sendRawTransaction(request.signedTxHex());
-redisTemplate.opsForValue().set(idemKey, txId, 24, TimeUnit.HOURS);  // 24시간 TTL
+@Transactional
+public String commit(String authenticatedWalletAddress, LottoCommitRequest request) {
+    validateWalletSubject(authenticatedWalletAddress, request.fromAddress());
+    validateCommitRequest(request);
+
+    // [핵심] idempotencyKey null/blank 방어 — FE가 키를 안 보내도 NPE 없이 동작
+    // FE가 idempotencyKey를 전달하면 그 값으로, null이면 signedTxHex 앞 16자를 fallback으로 사용
+    String idemKeySuffix = StringUtils.hasText(request.idempotencyKey())
+        ? request.idempotencyKey()
+        : request.signedTxHex().substring(0, Math.min(16, request.signedTxHex().length()));
+    String idemKey = IDEM_PREFIX + idemKeySuffix;  // "lotto:idem:{suffix}"
+
+    String existingTxId = redisTemplate.opsForValue().get(idemKey);
+    if (existingTxId != null) {
+        // 이미 처리된 요청 → 기존 txId 반환 (RPC 재호출 없음)
+        log.info("lotto commit duplicate request detected. idemKeySuffix={}", idemKeySuffix);
+        return existingTxId;
+    }
+
+    String txId = jackpotChainRpcClient.sendRawTransaction(request.signedTxHex());
+    redisTemplate.opsForValue().set(idemKey, txId, IDEM_TTL_HOURS, TimeUnit.HOURS);  // 24시간
+    ...
+}
 ```
 
-> **멱등키 설계 원칙:** 서버가 키를 생성하면 의미가 없다. 클라이언트가 재시도할 때 동일한 키를 가져와야 "이 요청은 이미 처리됐다"를 판단할 수 있다. UUID를 클라이언트에서 생성해 전달하는 이유다.
+**Redis 키 구조:**
+
+| 상황 | Redis 키 예시 |
+|------|-------------|
+| FE가 `idempotencyKey` 전달 | `lotto:idem:3f2a9b1c-...` |
+| FE가 `idempotencyKey` 미전달 (fallback) | `lotto:idem:01000000017a3b...` (txHex 앞 16자) |
+
+> **멱등키를 클라이언트가 생성하는 이유**: 서버가 키를 생성하면 재시도 시 새 키가 생성된다. 클라이언트가 같은 키를 들고 재시도해야 "이미 처리됐다"고 판단할 수 있다.  
+> **`@Transactional` 추가 이유**: Redis 멱등키 저장은 DB 트랜잭션과 별개지만, 검증 → RPC → Redis 흐름이 단일 처리 단위임을 명시한다. Redis는 트랜잭션에 참여하지 않으므로, RPC 성공 후 Redis 저장 실패 시 멱등키 없이 txId가 소실될 수 있다는 한계는 존재한다(엣지 케이스).
+
+---
+
+### 2. Lotto claim — commitHash 기반 멱등키
+
+**구현 위치**: `LottoService.claim()`
+
+**왜 필요한가**: claim은 `commitHash`당 1회만 가능하다. commit과 달리 FE에서 별도 UUID를 생성할 필요 없이 `commitHash` 자체가 자연스러운 멱등키다. 동일 claim TX를 두 번 제출하면 보상이 이중 지급될 수 있다.
+
+**중복 시 응답 전략**: 단순히 409를 반환하지 않고 **기존 응답을 재구성해 반환**한다. FE 입장에서 재시도는 성공처럼 보여야 한다 — 멱등성의 핵심 원칙이다.
+
+```java
+// LottoService.java
+
+public LottoClaimResponse claim(String authenticatedWalletAddress, LottoClaimRequest request) {
+    ...
+    // claim은 commitHash당 1회만 — commitHash가 자연스러운 멱등키
+    String claimIdemKey = IDEM_PREFIX + "claim:" + request.commitHash();
+    String existingClaimTxId = redisTemplate.opsForValue().get(claimIdemKey);
+    if (existingClaimTxId != null) {
+        log.info("lotto claim duplicate request detected. commitHash={}", request.commitHash());
+        // 기존 claimTxId로 응답 재구성 (409 반환 ✗, 성공 응답 재구성 ✓)
+        LottoEntry entry = lottoEntryRepository.findByCommitTransactionTxId(request.commitHash())
+            .orElseThrow(LottoEntryNotFoundException::new);
+        Long currentHeight = jackpotChainRpcClient.getBlockCount();
+        String status = resolveResultStatus(entry, currentHeight);
+        Long rewardJack = resolveRewardJack(status, entry.getMatchCount(), entry.getRewardJack());
+        return new LottoClaimResponse(existingClaimTxId, entry.getMatchCount(), rewardJack, LocalDateTime.now());
+    }
+
+    ...
+    String claimTxId;
+    try {
+        claimTxId = jackpotChainRpcClient.sendRawTransaction(request.signedTxHex());
+    } catch (Exception e) {
+        // RPC 실패 시 commitHash 포함 — 로그 검색 시 특정 claim 추적 가능
+        log.error("lotto claim rpc failed. commitHash={} fromAddress={}",
+            request.commitHash(), request.fromAddress());
+        throw e;
+    }
+
+    redisTemplate.opsForValue().set(claimIdemKey, claimTxId, IDEM_TTL_HOURS, TimeUnit.HOURS);
+    ...
+}
+```
+
+**commit vs claim 멱등키 비교:**
+
+| | commit | claim |
+|--|--------|-------|
+| 멱등키 생성자 | FE (UUID) | 서버 (`commitHash` 기반) |
+| Redis 키 | `lotto:idem:{idempotencyKey}` | `lotto:idem:claim:{commitHash}` |
+| null 대응 | txHex 앞 16자 fallback | 해당 없음 (commitHash는 필수값) |
+| 중복 응답 | 기존 `txId` 반환 | 기존 `claimTxId` + 엔트리 재조회 응답 |
+
+---
+
+### 3. Auth Challenge — 단방향 무효화 (used 플래그)
+
+**구현 위치**: `AuthService.verifyChallenge()`
+
+**왜 필요한가**: challenge는 1회용이다. 같은 `challengeId`로 두 번 verify를 시도하면 서명 replay 공격이 가능하다. 이를 방지하기 위해 `used` 플래그로 단방향 무효화한다.
+
+```java
+// AuthService.java
+
+AuthChallenge challenge = authChallengeRepository.findById(request.challengeId())
+    .orElseThrow(AuthChallengeNotFoundException::new);
+
+// used=true 이거나 TTL 초과 → 즉시 거절
+if (challenge.used() || challenge.isExpired(LocalDateTime.now())) {
+    authChallengeRepository.delete(request.challengeId());
+    throw new AuthChallengeNotFoundException();
+}
+
+// 검증 통과 → used=true 마킹 (이후 동일 challengeId로 재사용 불가)
+authChallengeRepository.save(challenge.markUsed());
+```
+
+이 패턴은 멱등성보다는 **단방향 무효화(one-time use)**에 가깝다. 동일 challenge로 두 번 verify해도 두 번째는 반드시 실패한다.
+
+---
+
+### 4. 블록 동기화 — DB unique constraint 멱등성
+
+**구현 위치**: `BlockchainReadModelSyncService.syncToTip()`
+
+**왜 필요한가**: RabbitMQ At-Least-Once 보장으로 `node.block.created` 이벤트가 두 번 이상 전달될 수 있다. 동일 블록 높이를 두 번 DB에 저장하면 데이터 불일치가 생긴다.
+
+Redis가 아닌 **DB unique constraint**를 최후 방어선으로 사용한다. `check-then-act` 패턴만으로는 Race condition에 취약하다. 두 스레드가 동시에 `findByHeight()` → 없음 → `save()` 시 한쪽이 unique 위반으로 실패한다.
+
+```java
+// BlockchainReadModelSyncService.java
+
+for (long height = ...; height <= currentHeight; height++) {
+    try {
+        syncBlock(height);
+    } catch (DataIntegrityViolationException e) {
+        // unique constraint 위반 = 이미 동기화된 블록 → 정상 흐름으로 처리
+        log.warn("[syncToTip] block already exists, skipping. height={}", height);
+    }
+}
+```
+
+이 방식은 **DB가 최후 보루** 역할을 한다. 애플리케이션 레벨 check를 통과해도 DB constraint가 중복을 차단하고, 예외를 정상 흐름으로 처리해 다음 블록 동기화를 계속한다.
+
+---
+
+### 멱등성 패턴별 선택 기준
+
+| 패턴 | 적합한 상황 | 예시 |
+|------|-----------|------|
+| **Redis 키 (клиент UUID)** | 클라이언트가 재시도하는 쓰기 요청, 짧은 TTL 허용 | lotto commit |
+| **Redis 키 (서버 도메인 ID)** | 도메인 엔티티 ID가 자연 멱등키인 경우 | lotto claim (commitHash) |
+| **DB unique constraint** | 영구 보존이 필요하거나 분산 환경에서 Race condition 우려 | block 동기화, wallet 생성 |
+| **used 플래그** | 단방향 무효화 — 성공 후 절대 재사용 불가 | auth challenge |
+
+> **공통 원칙**: 멱등성은 "두 번 처리해도 결과가 같다"는 것이지 "두 번째는 에러를 낸다"는 뜻이 아니다. 특히 클라이언트 재시도 시나리오에서는 두 번째 요청도 첫 번째와 동일한 성공 응답을 반환해야 FE가 혼란 없이 동작한다.
 
 ---
 

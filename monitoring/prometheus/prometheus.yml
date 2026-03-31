@@ -34,3 +34,13 @@ scrape_configs:
         labels:
           env: prod
           color: green
+
+  # cAdvisor — 컨테이너 리소스 메트릭 (CPU, 메모리, 네트워크, I/O)
+  # dev/prod가 동일 EC2 호스트이므로 cAdvisor 1개로 모든 컨테이너 커버
+  # scrape_interval 30s: cAdvisor 메트릭 수가 많으므로 부하 완화
+  - job_name: 'cadvisor'
+    scrape_interval: 30s
+    static_configs:
+      - targets: ['jc-cadvisor:8080']
+        labels:
+          env: prod
