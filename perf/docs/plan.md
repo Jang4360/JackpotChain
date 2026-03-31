@@ -1,365 +1,78 @@
-# JackpotChain 성능 개선 계획
+# JackpotChain 성능 개선 계획 (Virtual Thread + 병렬 처리 적용)
 
-> 작성일: 2026-03-26
-> Baseline 결과: `perf/results/baseline_read_20260326_123600.json`
-> 측정 명령어: `bash perf/run.sh read http://localhost:13000`
-
----
-
-## 전제: 테스트 동작을 위한 의존성 체인
-
-lotto 엔드포인트가 정상 응답하려면 아래 순서가 모두 선행되어야 한다.
-
-```
-1. 지갑 등록 (POST /v1/wallet)
-        ↓
-2. 온보딩 보상 지급 (1 POT → blockchain TX 생성)
-        ↓
-3. 블록 채굴 확정 (TX가 블록에 포함되어야 POT 잔액 반영)
-        ↓
-4. 인증 (challenge → ECDSA 서명 → verify → JWT accessToken 발급)
-        ↓
-5. JWT를 Authorization 헤더에 포함해 lotto 요청
-   GET /api/v1/lotto?address=...
-   GET /api/v1/lotto/entries?address=...
-```
-
-**JWT access token TTL = 15분** (`jwt.access-expiration: 900000ms`)
-→ 4단계 완료 후 15분 이내에 테스트를 실행해야 한다.
-
-**`prepare_wallets.py`의 한계**:
-- 이미 등록된 지갑 주소는 건너뜀 (증분 추가 모드)
-- **기존 50개 지갑의 토큰은 갱신하지 않음**
-- 재실행해도 기존 지갑의 `accessToken`은 그대로 (만료 상태 유지)
-
-→ 토큰 재발급 전용 스크립트 `refresh_tokens.py`가 필요 (Step 0에서 신규 작성)
+> 작성일: 2026-03-31
+> 테스트 대상 API: `dashboard`, `lotto_overview`, `lotto_entries`
 
 ---
 
-## Baseline 결과 요약
+## 1. 개선 배경 및 목표
 
-| 시나리오 | VU | avg | p90 | p95 | p99 | HTTP 실패율 | 실패 원인 | 목표 |
-|---------|-----|-----|-----|-----|-----|------------|---------|------|
-| dashboard | 100 | 6,617ms | 7,374ms | **7,689ms** | 8,142ms | 0% | 없음 (느리지만 성공) | p95 < 500ms ❌ |
-| lotto_overview | 50 | 7ms | 11ms | 14ms | 26ms | **100%** | **401 Unauthorized (JWT 만료)** | 실패율 < 1% ❌ |
-| lotto_entries | 50 | 7ms | 11ms | 14ms | 28ms | **100%** | **401 Unauthorized (JWT 만료)** | 실패율 < 1% ❌ |
+**기존 성능 한계의 근본 원인 분석:**
+1. **직렬 RPC 호출**: `dashboard`는 23회, `lotto` 관련 API는 3회의 블록체인 노드 RPC 호출을 직렬로 수행하여 응답 시간이 매우 길어짐.
+2. **DB 커넥션 풀 고갈**: `lotto_overview`와 `lotto_entries` 등은 `@Transactional`로 인해 DB 커넥션을 획득한 상태로 긴 RPC 호출을 대기하게 됨. 이로 인해 100~500 VU의 부하가 발생하면 HikariPool이 순식간에 고갈되고 다른 요청들이 500 Timeout 에러를 반환.
+3. **스레드 풀 포화**: Spring의 기본 OS 스레드 풀 최대치는 200이며 각 스레드는 약 1MB 메모리를 점유함. 다량의 요청이 I/O(네트워크 RPC)를 대기하면서 1000 VU 환경에서 심각한 스레드 경합 붕괴가 발생.
 
-### 병목 분석
+**개선 목표:**
+가벼운 **가상 스레드(Virtual Threads)**와 **CompletableFuture**를 도입하여 독립적인 다중 RPC 호출을 병렬로 처리함으로써,
+1. API 응답 시간 레이턴시의 극적인 단축
+2. DB 커넥션 점유 시간 최소화를 통한 HikariPool 병목 해소
+3. OS 스레드 경합 없이 1000 VU 부하 테스트 통과  
 
-**dashboard 7,689ms 원인** — 요청 1건당 RPC 23번 직렬 호출
-```
-getBlockchainInfo()          → RPC 1회
-getPeerInfo()                → RPC 1회
-getMempoolTransactionCount() → RPC 1회
-getRecentBlocks(limit=10):
-  getBlockHash(height) × 10  → RPC 10회
-  getBlock(hash)       × 10  → RPC 10회
-                         합계: 23회 (직렬, 캐시 없음)
-```
-
-**lotto_overview 잠재 병목** — 캐시 미스 시 RPC 3회 직렬 호출
-```
-getBalances(address)   → RPC 1회 (주소별 잔액)
-getJackpotPool()       → RPC 1회 (풀 상태)
-getLottoInfo()         → RPC 1회 (로또 정보)
-```
-현재는 JWT 만료로 측정 불가. 토큰 재발급 후 Step 1부터 실제 측정.
-
-**RPC 클라이언트 공통 문제** — TCP 커넥션 풀 없음
-```java
-// JackpotChainHttpRpcClient.java 54줄
-SimpleClientHttpRequestFactory  // 요청마다 새 TCP 소켓 생성/소멸
-```
+이를 확인하기 위해 기존 Phase 1, 2를 유지한 채, 병렬 처리와 캐시의 효과를 명확히 분리하여 4개의 Phase로 성능을 재측정한다.
 
 ---
 
-## 개선 단계 계획
+## 2. 성능 테스트 단계 (Phases)
+
+### Phase 1: Baseline (순정 상태)
+- **상태**: 성능 관련 최적화 코드가 없는 상태 (직렬 RPC 호출, 캐시 없음, 커넥션 풀 없음)
+- **목적**: 성능 지표의 기준점 확인
+
+### Phase 2: HTTP 커넥션 풀 적용
+- **상태**: Apache HttpClient 5를 사용한 TCP 커넥션 풀 적용 상태
+- **목적**: 매 RPC 호출마다 소켓을 생성하는 오버헤드 제거 효과 확인
+
+### Phase 3: 가상 스레드 + CompletableFuture 병렬 처리 (Redis 캐시 OFF)
+- **목표**: 캐시 효과라는 변인을 제거한 상태에서, 순수하게 가상 스레드와 병렬 처리가 레이턴시 단축과 커넥션/스레드 풀 병목 해소에 미치는 효과를 확인한다.
+- **측정 부하**: 200 VU, 500 VU, 1000 VU
+- **구현 방안**:
+  1. `application-local.yml`을 통해 가상 스레드 활성화 (`spring.threads.virtual.enabled: true`)
+  2. `Redis` 캐시 관련 설정 주석 처리 (혹은 `spring.cache.type=none`으로 비활성화). 단순 DB 및 직접 병렬 RPC의 성능 점검.
+  3. `BlockchainQueryService.java` 내 `getRecentBlocks()` 10개 블록/해시 조회를 `CompletableFuture` 병렬 처리로 리팩토링.
+  4. `LottoService.java` 등 `lotto` 관련 API 내의 다중 조회 (`getBalances`, `getJackpotPool`, `getLottoInfo` 등) 역시 `CompletableFuture` 부분 병렬화 구현.
+
+### Phase 4: 병렬 처리 + Redis 캐시 ON (최종 최적화)
+- **목표**: 가상 스레드 기반 병렬 처리 구조 위에 블록/대시보드 Redis 캐시를 다시 활성화하여 극강의 최적화 상태를 구성한다. 1000 VU 부하에서 시스템이 붕괴하지 않고 목표 기준(p95 < 500ms, 실패율 < 1%) 내에 들어오는지 확인한다.
+- **측정 부하**: 200 VU, 500 VU, 1000 VU
+- **구현 방안**:
+  1. Phase 3에서 주석 처리했던 Redis Cache 설정 및 `@Cacheable` 어노테이션 복구.
+  2. 캐시 히트/미스가 결합된 병렬 처리 동작 확인.
 
 ---
 
-### Step 0 — 토큰 재발급 스크립트 작성 (테스트 선행 조건)
+## 3. 구현 세부 계획
 
-**문제**: `prepare_wallets.py`는 기존 지갑 토큰을 갱신하지 않아 테스트 시 모든 lotto 요청이 401
-
-**해결**: `test-wallets.json`에 저장된 `privateKeyHex` / `publicKeyHex`로 재인증하는 스크립트 신규 작성
-
-**신규 작성 파일**: `perf/setup/refresh_tokens.py`
-
-**동작 흐름**:
-```python
-# 1. test-wallets.json 로드
-wallets = json.loads(Path("perf/fixtures/test-wallets.json").read_text())
-
-# 2. 각 지갑마다 재인증
-for w in wallets:
-    priv = bytes.fromhex(w["privateKeyHex"])
-    pub  = bytes.fromhex(w["publicKeyHex"])
-    # POST /v1/auth/challenge → POST /v1/auth/verify
-    new_token = get_access_token(base_url, w["address"], priv, pub)
-    w["accessToken"] = new_token  # 갱신
-
-# 3. test-wallets.json 덮어쓰기 저장
-Path("perf/fixtures/test-wallets.json").write_text(json.dumps(wallets, indent=2))
-```
-
-**실행 명령어**:
-```bash
-# 테스트 직전에 항상 실행 (TTL 15분이므로 테스트 완료 전까지 유효)
-python perf/setup/refresh_tokens.py --base-url http://localhost:8080
-```
-
-**기대효과**:
-- lotto_overview / lotto_entries: 401 → 200
-- 실패율 100% → 0% (성능 개선 없이 테스트 자체가 정상화됨)
-- lotto_overview p95 예상: 수십~수백 ms (RPC 3회 기반)
-
-**측정**:
-```bash
-python perf/setup/refresh_tokens.py --base-url http://localhost:8080
-bash perf/run.sh read http://localhost:13000
-# 결과 파일을 step0_after_{ts}.json 으로 rename
-```
-
----
-
-### Step 1 — HikariCP 커넥션 풀 확장
-
-**문제**:
+### 3-1. 가상 스레드 활성화
+`BE-ssatto/src/main/resources/application-local.yml`
 ```yaml
-# application-local.yml 현재값
-hikari:
-  maximum-pool-size: 10       # 200 VU 동시 접근 시 부족
-  connection-timeout: 3000    # 3초 대기 후 타임아웃
-```
-lotto_overview, lotto_entries는 DB 기반 조회.
-200 VU가 동시에 접근하면 커넥션 10개 소진 후 대기 → 타임아웃 발생 가능.
-
-**수정 파일**: `BE-ssatto/src/main/resources/application-local.yml`
-
-**수정 위치**: 9~14줄
-
-```yaml
-# 변경 전
-hikari:
-  maximum-pool-size: 10
-  minimum-idle: 2
-  connection-timeout: 3000
-  idle-timeout: 600000
-  max-lifetime: 1800000
-
-# 변경 후
-hikari:
-  maximum-pool-size: 30       # 200 VU × 로또/지갑 DB 접근 비율 고려
-  minimum-idle: 5
-  connection-timeout: 5000    # 타임아웃 여유 확보
-  idle-timeout: 600000
-  max-lifetime: 1800000
+spring:
+  threads:
+    virtual:
+      enabled: true
 ```
 
-**기대효과**:
-- lotto p95 안정화 (커넥션 대기 제거)
-- dashboard에는 직접 효과 없음 (RPC 기반, DB 미사용)
-
-**측정**:
-```bash
-# 앱 재시작 → 토큰 재발급 → 테스트
-python perf/setup/refresh_tokens.py --base-url http://localhost:8080
-bash perf/run.sh read http://localhost:13000
-# → step1_after_{ts}.json
-```
-
----
-
-### Step 2 — RPC HTTP 커넥션 풀 적용
-
-**문제**:
-`SimpleClientHttpRequestFactory` = 요청마다 TCP 소켓 새로 생성/소멸.
-dashboard 100 VU × 23 RPC = 초당 수백 개의 TCP 연결 → OS 소켓 자원 고갈.
-lotto_overview 50 VU × 3 RPC = 추가 부하.
-
-**수정 파일 1**: `BE-ssatto/build.gradle`
-
-```groovy
-// dependencies 블록 내 추가
-implementation 'org.apache.httpcomponents.client5:httpclient5:5.3.1'
-```
-
-**수정 파일 2**: `BE-ssatto/src/main/java/ssatto/BE_ssatto/domain/blockchain/rpc/JackpotChainHttpRpcClient.java`
-
-수정 위치: import 블록 + 생성자 54~65줄
-
+### 3-2. Dashboard 병렬 처리 적용 (BlockchainQueryService)
+`dashboard`에서 10개의 최신 블록을 조회할 때 발생하는 20회의 직렬 RPC를 병렬화한다.
 ```java
-// 제거
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
-
-// 추가
-import org.apache.hc.client5.http.impl.classic.HttpClients;
-import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
-import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
-
-// 생성자 내 교체 (현재 54~55줄)
-// Before:
-SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
-requestFactory.setConnectTimeout(properties.getConnectTimeoutMs());
-requestFactory.setReadTimeout(properties.getReadTimeoutMs());
-
-// After:
-PoolingHttpClientConnectionManager cm = new PoolingHttpClientConnectionManager();
-cm.setMaxTotal(300);            // 전체 최대 커넥션
-cm.setDefaultMaxPerRoute(300);  // 노드 1개 대상이므로 전체와 동일
-var httpClient = HttpClients.custom().setConnectionManager(cm).build();
-HttpComponentsClientHttpRequestFactory requestFactory =
-    new HttpComponentsClientHttpRequestFactory(httpClient);
-requestFactory.setConnectTimeout(properties.getConnectTimeoutMs());
-requestFactory.setConnectionRequestTimeout(properties.getConnectTimeoutMs());
-// Spring 6.x: setReadTimeout 대신 RequestConfig로 소켓 타임아웃 설정
-```
-
-**기대효과**:
-- TCP 연결 재사용 → RPC 호출당 연결 오버헤드 수십 ms 제거
-- dashboard p95 예상: 7,689ms → 3,000~5,000ms (RPC 횟수는 유지)
-- lotto_overview p95 예상: 소폭 개선
-
-**측정**:
-```bash
-python perf/setup/refresh_tokens.py --base-url http://localhost:8080
-bash perf/run.sh read http://localhost:13000
-# → step2_after_{ts}.json
-```
-
----
-
-### Step 3 — Redis 캐싱 적용 (핵심 개선)
-
-**문제**:
-- 확정된 블록(`getBlock`, `getBlockHash`)은 **불변 데이터** → 매 요청마다 재조회 불필요
-- `getJackpotPool()`, `getLottoInfo()`도 블록 단위로 변경 → 짧은 TTL 캐시 적용 가능
-- 현재 `@EnableCaching` 없음, CacheConfig 없음 (Redis 인프라는 존재)
-
-**현재 상태 확인**:
-- `spring-boot-starter-data-redis` 의존성 있음 ✅
-- `CacheConfig.java` 없음 → 신규 생성 필요
-- `JackpotChainBlock` record → `Serializable` 구현 여부 확인 필요
-
-**수정 파일 1 (신규)**: `BE-ssatto/src/main/java/ssatto/BE_ssatto/global/config/CacheConfig.java`
-
-```java
-@Configuration
-@EnableCaching
-public class CacheConfig {
-
-    @Bean
-    public RedisCacheManager cacheManager(RedisConnectionFactory connectionFactory) {
-        GenericJackson2JsonRedisSerializer serializer =
-            new GenericJackson2JsonRedisSerializer();
-
-        // 불변 블록 데이터: TTL 10분
-        RedisCacheConfiguration blockConfig = RedisCacheConfiguration
-            .defaultCacheConfig()
-            .entryTtl(Duration.ofMinutes(10))
-            .serializeValuesWith(RedisSerializationContext.SerializationPair
-                .fromSerializer(serializer));
-
-        // 로또/풀 상태: 블록 생성 주기 고려 TTL 5초
-        RedisCacheConfiguration lottoConfig = RedisCacheConfiguration
-            .defaultCacheConfig()
-            .entryTtl(Duration.ofSeconds(5))
-            .serializeValuesWith(RedisSerializationContext.SerializationPair
-                .fromSerializer(serializer));
-
-        // dashboard 전체 응답: TTL 3초
-        RedisCacheConfiguration dashboardConfig = RedisCacheConfiguration
-            .defaultCacheConfig()
-            .entryTtl(Duration.ofSeconds(3))
-            .serializeValuesWith(RedisSerializationContext.SerializationPair
-                .fromSerializer(serializer));
-
-        return RedisCacheManager.builder(connectionFactory)
-            .withCacheConfiguration("blockHash", blockConfig)
-            .withCacheConfiguration("block", blockConfig)
-            .withCacheConfiguration("jackpotPool", lottoConfig)
-            .withCacheConfiguration("lottoInfo", lottoConfig)
-            .withCacheConfiguration("dashboard", dashboardConfig)
-            .build();
-    }
-}
-```
-
-**수정 파일 2**: `BE-ssatto/src/main/java/ssatto/BE_ssatto/domain/blockchain/rpc/JackpotChainHttpRpcClient.java`
-
-```java
-// getBlockHash() 위에 추가
-@Cacheable(value = "blockHash", key = "#height")
-@Override
-public String getBlockHash(long height) { ... }
-
-// getBlock() 위에 추가
-@Cacheable(value = "block", key = "#blockHash")
-@Override
-public JackpotChainBlock getBlock(String blockHash) { ... }
-
-// getJackpotPool() 위에 추가
-@Cacheable(value = "jackpotPool", key = "'global'")
-@Override
-public JackpotChainJackpotPool getJackpotPool() { ... }
-
-// getLottoInfo() 위에 추가
-@Cacheable(value = "lottoInfo", key = "'global'")
-@Override
-public JackpotChainLottoInfo getLottoInfo() { ... }
-```
-
-**수정 파일 3**: `BE-ssatto/src/main/java/ssatto/BE_ssatto/domain/blockchain/service/BlockchainQueryService.java`
-
-```java
-// getDashboard() 위에 추가
-@Cacheable(value = "dashboard", key = "#limit")
-public BlockchainDashboardResponse getDashboard(int limit) { ... }
-```
-
-**수정 파일 4**: `BE-ssatto/src/main/java/ssatto/BE_ssatto/domain/blockchain/rpc/JackpotChainBlock.java`
-(Redis JSON 직렬화를 위해 필요할 수 있음)
-```java
-// record에 implements Serializable 추가 또는
-// GenericJackson2JsonRedisSerializer가 record를 처리할 수 있는지 확인
-public record JackpotChainBlock(...) implements Serializable { }
-```
-
-**기대효과**:
-- dashboard: 캐시 히트 시 RPC 0회 → **p95 7,689ms → 10~50ms 예상**
-- lotto_overview: `getJackpotPool` / `getLottoInfo` 캐시 히트 시 RPC 1회(`getBalances`만)로 감소
-- 노드 RPC 부하 90%+ 감소
-
-**측정**:
-```bash
-python perf/setup/refresh_tokens.py --base-url http://localhost:8080
-bash perf/run.sh read http://localhost:13000
-# → step3_after_{ts}.json
-```
-
----
-
-### Step 4 — (선택) RPC 병렬 호출
-
-**조건**: Step 3 이후에도 dashboard p95 > 500ms인 경우에만 진행
-
-**문제**:
-캐시 콜드 스타트(첫 요청 or TTL 만료) 시 `getRecentBlocks()`의 블록 10개를 여전히 직렬 조회.
-
-**수정 파일**: `BE-ssatto/src/main/java/ssatto/BE_ssatto/domain/blockchain/service/BlockchainQueryService.java`
-
-수정 위치: `getRecentBlocks()` 메서드 (94~115줄)
-
-```java
-// Before: for 루프 직렬
+// AS-IS: 직렬 순회
 for (long height = currentHeight; height >= startHeight; height--) {
     String blockHash = jackpotChainRpcClient.getBlockHash(height);
     JackpotChainBlock block = jackpotChainRpcClient.getBlock(blockHash);
-    ...
+    // ...
 }
 
-// After: CompletableFuture 병렬
-List<CompletableFuture<BlockchainDashboardBlockResponse>> futures =
+// TO-BE: CompletableFuture + Virtual Threads 병렬 처리
+List<CompletableFuture<BlockchainDashboardBlockResponse>> futures = 
     LongStream.rangeClosed(startHeight, currentHeight)
         .boxed()
         .map(height -> CompletableFuture.supplyAsync(() -> {
@@ -369,72 +82,38 @@ List<CompletableFuture<BlockchainDashboardBlockResponse>> futures =
         }))
         .toList();
 
-List<BlockchainDashboardBlockResponse> blocks =
-    futures.stream()
+List<BlockchainDashboardBlockResponse> blocks = futures.stream()
         .map(CompletableFuture::join)
         .sorted(Comparator.comparingLong(BlockchainDashboardBlockResponse::height).reversed())
         .toList();
 ```
 
-**기대효과**:
-- 캐시 미스 시: 직렬 20 RPC → 병렬 (1+1+10동시) = 응답시간 대폭 단축
-- Step 3만으로 p95 < 500ms 달성 시 이 단계 생략 가능
+### 3-3. Lotto API 병렬 처리 적용
+`lotto_overview`와 `lotto_entries`에서 실행되는 복수의 RPC 및 DB 조회를 병렬화해 `@Transactional` 유지 시간을 최소화한다.
+```java
+// CompletableFuture를 사용하여 의존성이 없는 RPC 호출 병렬 실행
+var balancesFuture = CompletableFuture.supplyAsync(() -> jackpotChainRpcClient.getBalances(address));
+var poolFuture = CompletableFuture.supplyAsync(() -> jackpotChainRpcClient.getJackpotPool());
+var infoFuture = CompletableFuture.supplyAsync(() -> jackpotChainRpcClient.getLottoInfo());
 
-**측정**:
-```bash
-python perf/setup/refresh_tokens.py --base-url http://localhost:8080
-bash perf/run.sh read http://localhost:13000
-# → step4_after_{ts}.json
+// 모두 완료될 때까지 대기
+CompletableFuture.allOf(balancesFuture, poolFuture, infoFuture).join();
+
+var balances = balancesFuture.get();
+var jackpotPool = poolFuture.get();
+var lottoInfo = infoFuture.get();
 ```
 
 ---
 
-## 단계별 실행 체크리스트
+## 4. 단계별 측정 절차
 
-### 매 측정 전 공통 절차
-```bash
-# 1. 앱 재시작 (JVM warm-up 초기화)
-docker-compose -f docker-compose.local.yml restart be
+1. **테스트 데이터 준비**: `perf/setup/refresh_tokens.py`를 실행하여 15분 수명의 JWT 토큰 갱신.
+2. **부하 시나리오 실행**: `k6` 환경에서 `VU` 수치를 200, 500, 1000으로 조정하며 각 측정을 수행.
+3. **결과 기록**: `perf/docs/results.md` 및 JSON 로깅 파일에 p95 지연 시간 및 HTTP 실패율(특히 500 에러) 기록. 
+4. **분석**: 가상 스레드 병렬화(Phase 3)가 HikariPool 500 에러를 얼마나 감소시키는지 파악 후, 캐시 온전 적용(Phase 4)으로 마무리 성능 비교.
 
-# 2. 스택 정상 확인
-curl http://localhost:13000/api/v1/blockchain/dashboard?limit=10
-
-# 3. 토큰 재발급 (JWT 15분 TTL — 테스트 직전 필수)
-python perf/setup/refresh_tokens.py --base-url http://localhost:8080
-
-# 4. 테스트 실행 (15분 이내 완료)
-bash perf/run.sh read http://localhost:13000
-```
-
----
-
-## 단계별 성능 비교표
-
-각 Step 완료 후 결과를 직접 기입:
-
-| 단계 | 결과 파일 | dashboard p95 | lotto_overview p95 | lotto_entries p95 | 전체 실패율 | 목표 달성 |
-|------|---------|:------------:|:-----------------:|:----------------:|:---------:|:--------:|
-| Baseline | baseline_read_20260326_123600.json | 7,689ms | 14ms (401) | 14ms (401) | 88.2% | ❌ |
-| Step 0 (토큰 재발급) | step0_after_{ts}.json | - | - | - | - | - |
-| Step 1 (HikariCP) | step1_after_{ts}.json | - | - | - | - | - |
-| Step 2 (커넥션 풀) | step2_after_{ts}.json | - | - | - | - | - |
-| Step 3 (Redis 캐시) | step3_after_{ts}.json | - | - | - | - | - |
-| Step 4 (병렬 RPC) | step4_after_{ts}.json | - | - | - | - | - |
-
-**목표**: dashboard p95 < 500ms, lotto p95 < 500ms, 전체 실패율 < 1%
-
----
-
-## 파일 수정 위치 요약
-
-| Step | 수정/생성 파일 | 유형 | 핵심 변경 내용 |
-|------|-------------|------|-------------|
-| Step 0 | `perf/setup/refresh_tokens.py` | 신규 생성 | 기존 지갑 JWT 재발급 |
-| Step 1 | `BE-ssatto/src/main/resources/application-local.yml` | 값 변경 | HikariCP pool 10→30 |
-| Step 2 | `BE-ssatto/build.gradle` | 의존성 추가 | httpclient5 추가 |
-| Step 2 | `.../rpc/JackpotChainHttpRpcClient.java` | 클래스 수정 | SimpleClientHttpRequestFactory → HttpComponentsClientHttpRequestFactory |
-| Step 3 | `.../global/config/CacheConfig.java` | 신규 생성 | @EnableCaching + TTL별 캐시 설정 |
-| Step 3 | `.../blockchain/service/BlockchainQueryService.java` | 어노테이션 추가 | `@Cacheable("dashboard")` |
-| Step 3 | `.../rpc/JackpotChainHttpRpcClient.java` | 어노테이션 추가 | `@Cacheable` on getBlock, getBlockHash, getJackpotPool, getLottoInfo |
-| Step 3 | `.../rpc/JackpotChainBlock.java` | 인터페이스 추가 | `implements Serializable` (필요 시) |
-| Step 4 | `.../blockchain/service/BlockchainQueryService.java` | 로직 변경 | getRecentBlocks() 병렬화 |
+| 단계 | 테스트 환경 | 대상 VU | 예상 효과 (p95 / 실패율) |
+|---|---|---|---|
+| Phase 3 | 가상 스레드 병렬화 (Cache OFF) | 200 / 500 / 1000 | I/O 블로킹 스레드 반환, HikariPool 점유 시간 단축 기대 (p95 대폭 단축) |
+| Phase 4 | 가상 스레드 병렬화 (Cache ON) | 200 / 500 / 1000 | 완전 최적화 상태, 1000VU 붕괴 극복 및 안정적 응답 기대 |

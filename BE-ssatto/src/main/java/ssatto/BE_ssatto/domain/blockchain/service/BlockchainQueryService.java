@@ -96,24 +96,30 @@ public class BlockchainQueryService {
     private List<BlockchainDashboardBlockResponse> getRecentBlocks(long currentHeight, int limit) {
         int resolvedLimit = limit > 0 ? limit : DEFAULT_LIMIT;
         long startHeight = Math.max(0, currentHeight - resolvedLimit + 1);
-        List<BlockchainDashboardBlockResponse> blocks = new ArrayList<>();
 
-        for (long height = currentHeight; height >= startHeight; height--) {
-            String blockHash = jackpotChainRpcClient.getBlockHash(height);
-            JackpotChainBlock block = jackpotChainRpcClient.getBlock(blockHash);
-            blocks.add(new BlockchainDashboardBlockResponse(
-                block.height(),
-                block.hash(),
-                block.transactionCount(),
-                toLocalDateTime(block.timestamp()),
-                block.minerAddress(),
-                block.rewardJack(),
-                block.confirmations(),
-                calculateJackpotContribution(block.feeRewardJack())
-            ));
-        }
+        List<java.util.concurrent.CompletableFuture<BlockchainDashboardBlockResponse>> futures =
+            java.util.stream.LongStream.rangeClosed(startHeight, currentHeight)
+                .boxed()
+                .map(height -> java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                    String blockHash = jackpotChainRpcClient.getBlockHash(height);
+                    JackpotChainBlock block = jackpotChainRpcClient.getBlock(blockHash);
+                    return new BlockchainDashboardBlockResponse(
+                        block.height(),
+                        block.hash(),
+                        block.transactionCount(),
+                        toLocalDateTime(block.timestamp()),
+                        block.minerAddress(),
+                        block.rewardJack(),
+                        block.confirmations(),
+                        calculateJackpotContribution(block.feeRewardJack())
+                    );
+                }))
+                .toList();
 
-        return blocks;
+        return futures.stream()
+            .map(java.util.concurrent.CompletableFuture::join)
+            .sorted(java.util.Comparator.comparingLong(BlockchainDashboardBlockResponse::height).reversed())
+            .toList();
     }
 
     private List<Integer> mapPeerIndexes(List<JackpotChainPeerInfo> peerInfos) {
