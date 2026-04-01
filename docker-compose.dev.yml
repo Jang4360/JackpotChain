@@ -139,7 +139,11 @@ services:
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD}
       JWT_SECRET: ${JWT_SECRET}
       JACKPOTCHAIN_RPC_URL: http://jackpotchain-node-dev:8776
-      JAVA_OPTS: "-Xms256m -Xmx512m -XX:+UseContainerSupport"
+      JAVA_OPTS: "-Xms1g -Xmx4g -XX:+UseContainerSupport"
+    deploy:
+      resources:
+        limits:
+          memory: 8G
     ports:
       - "127.0.0.1:8091:8080"
     depends_on:
