@@ -33,6 +33,7 @@ import ssatto.BE_ssatto.domain.lotto.exception.LottoEntryMappingException;
 import ssatto.BE_ssatto.domain.lotto.exception.LottoEntryNotFoundException;
 import ssatto.BE_ssatto.domain.lotto.entity.LottoEntry;
 import ssatto.BE_ssatto.domain.lotto.entity.LottoEntryStatus;
+import ssatto.BE_ssatto.domain.lotto.repository.JackpotPoolRepository;
 import ssatto.BE_ssatto.domain.lotto.repository.LottoEntryRepository;
 import ssatto.BE_ssatto.global.logging.BusinessEventLogger;
 import ssatto.BE_ssatto.global.logging.LoggingEventType;
@@ -57,6 +58,7 @@ public class LottoService {
 
     private final JackpotChainRpcClient jackpotChainRpcClient;
     private final LottoEntryRepository lottoEntryRepository;
+    private final JackpotPoolRepository jackpotPoolRepository;
     private final WalletAuthCrypto walletAuthCrypto;
     private final BlockchainReadModelSyncService blockchainReadModelSyncService;
     private final StringRedisTemplate redisTemplate;
@@ -354,13 +356,14 @@ public class LottoService {
     public LottoEntriesResponse getEntries(String authenticatedWalletAddress, String address, String status) {
         validateAddress(address);
         validateWalletSubject(authenticatedWalletAddress, address);
-        blockchainReadModelSyncService.syncToTip();
 
         LottoEntryStatus entryStatus = parseEntryStatus(status);
         List<LottoEntry> entries = entryStatus == null
             ? lottoEntryRepository.findByWalletAddressOrderByCreatedAtDesc(address)
             : lottoEntryRepository.findByWalletAddressAndStatusOrderByCreatedAtDesc(address, entryStatus);
-        Long currentHeight = jackpotChainRpcClient.getBlockCount();
+        Long currentHeight = jackpotPoolRepository.findById(1L)
+            .map(JackpotPool::getLastSyncedHeight)
+            .orElse(0L);
 
         return new LottoEntriesResponse(entries.stream()
             .map(entry -> toEntrySummary(entry, currentHeight))
