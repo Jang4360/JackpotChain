@@ -31,6 +31,7 @@ import ssatto.BE_ssatto.domain.lotto.exception.InvalidLottoNumbersException;
 import ssatto.BE_ssatto.domain.lotto.exception.InvalidLottoRequestException;
 import ssatto.BE_ssatto.domain.lotto.exception.LottoEntryMappingException;
 import ssatto.BE_ssatto.domain.lotto.exception.LottoEntryNotFoundException;
+import ssatto.BE_ssatto.domain.lotto.entity.JackpotPool;
 import ssatto.BE_ssatto.domain.lotto.entity.LottoEntry;
 import ssatto.BE_ssatto.domain.lotto.entity.LottoEntryStatus;
 import ssatto.BE_ssatto.domain.lotto.repository.JackpotPoolRepository;
