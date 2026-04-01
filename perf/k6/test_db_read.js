@@ -38,7 +38,10 @@ export default function () {
     });
 
     check(res, {
-        'status is 200': (r) => r.status === 200,
+        'status is 200':    (r) => r.status === 200,
+        'status is 401':    (r) => r.status === 401,
+        'status is 500':    (r) => r.status === 500,
+        'timeout (no res)': (r) => r.status === 0,
     });
 
     sleep(1);
