@@ -93,9 +93,15 @@ public class LottoService {
         validateAddress(address);
         validateWalletSubject(authenticatedWalletAddress, address);
 
-        JackpotChainBalances balances = jackpotChainRpcClient.getBalances(address);
-        JackpotChainJackpotPool jackpotPool = jackpotChainRpcClient.getJackpotPool();
-        JackpotChainLottoInfo lottoInfo = jackpotChainRpcClient.getLottoInfo();
+        var balancesFuture = java.util.concurrent.CompletableFuture.supplyAsync(() -> jackpotChainRpcClient.getBalances(address));
+        var poolFuture = java.util.concurrent.CompletableFuture.supplyAsync(() -> jackpotChainRpcClient.getJackpotPool());
+        var infoFuture = java.util.concurrent.CompletableFuture.supplyAsync(() -> jackpotChainRpcClient.getLottoInfo());
+
+        java.util.concurrent.CompletableFuture.allOf(balancesFuture, poolFuture, infoFuture).join();
+
+        JackpotChainBalances balances = balancesFuture.join();
+        JackpotChainJackpotPool jackpotPool = poolFuture.join();
+        JackpotChainLottoInfo lottoInfo = infoFuture.join();
 
         return new LottoOverviewResponse(
             balances.jackSatoshi(),

@@ -1,60 +1,119 @@
-# JackpotChain Backend 성능 튜닝 및 최적화 계획
+# JackpotChain 성능 개선 계획 (Virtual Thread + 병렬 처리 적용)
 
-본 문서는 `GET /blockchain/dashboard`, `GET /lotto/overview`, `GET /lotto/entries` 3대 핵심 API의 성능 병목(직렬 RPC 호출 및 DB 커넥션 풀 고갈)을 근본적으로 해결하기 위한 작업 및 테스트 계획서입니다.
-
----
-
-## 1. 튜닝 목표 및 핵심 개선 사항
-
-### 🔴 문제점 요약
-1. **DB 커넥션 아사 (HikariCP Starvation)**: DB 쿼리가 단 1줄도 없는 API(`Lotto Overview`, `Dashboard` 등)에 무의미한 `@Transactional`이 설정되어, 네트워크 I/O(외부 파이썬 노드 통신)가 끝날 때까지 DB 커넥션을 인질로 잡고 있음.
-2. **직렬 RPC I/O 지연**: 하나의 API 내에서 3회~23회의 RPC 호출을 순서대로(Sequential) 기다리고 있어 레이턴시가 겉잡을 수 없이 길어짐.
-
-### 🟢 해결 방안
-1. **불필요한 `@Transactional(readOnly=true)` 전면 제거**: 불필요한 DB 커넥션 점령 원천 차단.
-2. **가상 스레드(Virtual Thread) + `CompletableFuture` 도입**: 직렬 대기 시간을 1번의 병렬 대기로 압축하고 톰캣 스레드 큐잉 현상을 해소.
+> 작성일: 2026-03-31
+> 테스트 대상 API: `dashboard`, `lotto_overview`, `lotto_entries`
 
 ---
 
-## 2. API별 상세 반영 계획
+## 1. 개선 배경 및 목표
 
-### ① `GET /blockchain/dashboard` (대시보드)
-* **현재 상태**: 단 1회의 요청에 RPC 23회를 직렬로 호출.
-* **개선 계획**:
-  * `BlockchainQueryService.getDashboard()` 내부 RPC 호출을 `CompletableFuture`와 가상 스레드 풀을 활용하여 병렬화.
-  * 블록 10개 조회 1개 그룹, Info/Peer/Mempool 1개 그룹으로 묶어서 동시 비동기 호출.
+**기존 성능 한계의 근본 원인 분석:**
+1. **직렬 RPC 호출**: `dashboard`는 23회, `lotto` 관련 API는 3회의 블록체인 노드 RPC 호출을 직렬로 수행하여 응답 시간이 매우 길어짐.
+2. **DB 커넥션 풀 고갈**: `lotto_overview`와 `lotto_entries` 등은 `@Transactional`로 인해 DB 커넥션을 획득한 상태로 긴 RPC 호출을 대기하게 됨. 이로 인해 100~500 VU의 부하가 발생하면 HikariPool이 순식간에 고갈되고 다른 요청들이 500 Timeout 에러를 반환.
+3. **스레드 풀 포화**: Spring의 기본 OS 스레드 풀 최대치는 200이며 각 스레드는 약 1MB 메모리를 점유함. 다량의 요청이 I/O(네트워크 RPC)를 대기하면서 1000 VU 환경에서 심각한 스레드 경합 붕괴가 발생.
 
-### ② `GET /lotto/overview` (로또 개요)
-* **현재 상태**: `@Transactional(readOnly=true)` 존재, RPC 3회(`balances`, `pool`, `info`) 직렬 호출.
-* **개선 계획**:
-  * `LottoService.getOverview()`에 선언된 `@Transactional` 전면 제거.
-  * 3개의 RPC 호출을 `CompletableFuture`를 통해 비동기로 1방에 날린 뒤 합침.
+**개선 목표:**
+가벼운 **가상 스레드(Virtual Threads)**와 **CompletableFuture**를 도입하여 독립적인 다중 RPC 호출을 병렬로 처리함으로써,
+1. API 응답 시간 레이턴시의 극적인 단축
+2. DB 커넥션 점유 시간 최소화를 통한 HikariPool 병목 해소
+3. OS 스레드 경합 없이 1000 VU 부하 테스트 통과  
 
-### ③ `GET /lotto/entries` (나의 로또 참여 내역)
-* **현재 상태**: DB 조회 자체는 필요하나, "DRAWING(추첨 중)" 상태의 티켓이 여러 장일 경우, 채굴된 최신 블록들의 해시를 가져오기 위해 반복문 안에서 RPC가 수십 번 직렬로 폭격됨.
-* **개선 계획**:
-  * DB 트랜잭션 범위는 최소한으로 유지.
-  * 조회해 온 엔티티들의 부분 결과(`computePartialResultNumbers`) 계산 시 발생하는 다중 RPC 호출을 `CompletableFuture`로 병렬 최적화.
+이를 확인하기 위해 기존 Phase 1, 2를 유지한 채, 병렬 처리와 캐시의 효과를 명확히 분리하여 4개의 Phase로 성능을 재측정한다.
 
 ---
 
-## 3. 테스트 진행 순서 (TDD & 점진적 측정)
+## 2. 성능 테스트 단계 (Phases)
 
-**목적**: "Redis 캐시가 모든 병목을 덮어버리는 현상"을 막고, **가상 스레드+비동기 구조 자체가 성능을 얼마나 끌어올리는지 순수하게 측정**하기 위함.
+### Phase 1: Baseline (순정 상태)
+- **상태**: 성능 관련 최적화 코드가 없는 상태 (직렬 RPC 호출, 캐시 없음, 커넥션 풀 없음)
+- **목적**: 성능 지표의 기준점 확인
 
-### [Phase A] 환경 초기화 (Baseline 세팅)
-1. **Redis 캐시 롤백 (임시 제거)**
-   * `CacheConfig` 또는 서비스 로직에서 대시보드 및 로또 개요 관련 `@Cacheable` 어노테이션을 잠시 주석 처리하거나 제거한다.
-2. 부하 테스트(k6, 500VU/1000VU)를 돌려 캐시가 없을 때의 처참한 '초기 쌩 성능(Baseline)'을 기록한다.
+### Phase 2: HTTP 커넥션 풀 적용
+- **상태**: Apache HttpClient 5를 사용한 TCP 커넥션 풀 적용 상태
+- **목적**: 매 RPC 호출마다 소켓을 생성하는 오버헤드 제거 효과 확인
 
-### [Phase B] 핵심 아키텍처 개선 (Virtual Thread + CompletableFuture)
-1. `application.yml`에 `spring.threads.virtual.enabled: true` 활성화.
-2. 세 가지 API의 불필요한 `@Transactional` 제거 및 `CompletableFuture` 비동기 로직 반영.
-3. 부하 테스트 2차 진행.
-   * **기대 효과**: 캐시가 없는 상태임에도 불구하고 직렬 23번 대기가 1번 대기로 줄어들고, 1000VU가 큐잉 없이 통과되므로 **p95 지연 시간이 혁명적으로 감소(예: 9초 → 0.3초 이내)**함을 증명.
+### Phase 3: 가상 스레드 + CompletableFuture 병렬 처리 (Redis 캐시 OFF)
+- **목표**: 캐시 효과라는 변인을 제거한 상태에서, 순수하게 가상 스레드와 병렬 처리가 레이턴시 단축과 커넥션/스레드 풀 병목 해소에 미치는 효과를 확인한다.
+- **측정 부하**: 200 VU, 500 VU, 1000 VU
+- **구현 방안**:
+  1. `application-local.yml`을 통해 가상 스레드 활성화 (`spring.threads.virtual.enabled: true`)
+  2. `Redis` 캐시 관련 설정 주석 처리 (혹은 `spring.cache.type=none`으로 비활성화). 단순 DB 및 직접 병렬 RPC의 성능 점검.
+  3. `BlockchainQueryService.java` 내 `getRecentBlocks()` 10개 블록/해시 조회를 `CompletableFuture` 병렬 처리로 리팩토링.
+  4. `LottoService.java` 등 `lotto` 관련 API 내의 다중 조회 (`getBalances`, `getJackpotPool`, `getLottoInfo` 등) 역시 `CompletableFuture` 부분 병렬화 구현.
 
-### [Phase C] 캐시 재도입 (Final Touch)
-1. **Redis 캐시 원복 (`@Cacheable` 다시 켜기)**
-2. 최종 부하 테스트 진행.
-   * **기대 효과**: 캐시 히트 시에는 당연히 0ms 수준으로 즉각 응답. 
-   * **궁극적 달성**: 3초 뒤 캐시가 만료되어 1000명이 동시에 쌩 API를 찌르는 '캐시 스탬피드(Stampede)' 상황이 터지더라도, Phase B에서 구조를 완벽히 짰기 때문에 서버가 터지지 않고 부드럽게 넘김을 확인.
+### Phase 4: 병렬 처리 + Redis 캐시 ON (최종 최적화)
+- **목표**: 가상 스레드 기반 병렬 처리 구조 위에 블록/대시보드 Redis 캐시를 다시 활성화하여 극강의 최적화 상태를 구성한다. 1000 VU 부하에서 시스템이 붕괴하지 않고 목표 기준(p95 < 500ms, 실패율 < 1%) 내에 들어오는지 확인한다.
+- **측정 부하**: 200 VU, 500 VU, 1000 VU
+- **구현 방안**:
+  1. Phase 3에서 주석 처리했던 Redis Cache 설정 및 `@Cacheable` 어노테이션 복구.
+  2. 캐시 히트/미스가 결합된 병렬 처리 동작 확인.
+
+---
+
+## 3. 구현 세부 계획
+
+### 3-1. 가상 스레드 활성화
+`BE-ssatto/src/main/resources/application-local.yml`
+```yaml
+spring:
+  threads:
+    virtual:
+      enabled: true
+```
+
+### 3-2. Dashboard 병렬 처리 적용 (BlockchainQueryService)
+`dashboard`에서 10개의 최신 블록을 조회할 때 발생하는 20회의 직렬 RPC를 병렬화한다.
+```java
+// AS-IS: 직렬 순회
+for (long height = currentHeight; height >= startHeight; height--) {
+    String blockHash = jackpotChainRpcClient.getBlockHash(height);
+    JackpotChainBlock block = jackpotChainRpcClient.getBlock(blockHash);
+    // ...
+}
+
+// TO-BE: CompletableFuture + Virtual Threads 병렬 처리
+List<CompletableFuture<BlockchainDashboardBlockResponse>> futures = 
+    LongStream.rangeClosed(startHeight, currentHeight)
+        .boxed()
+        .map(height -> CompletableFuture.supplyAsync(() -> {
+            String hash = jackpotChainRpcClient.getBlockHash(height);
+            JackpotChainBlock block = jackpotChainRpcClient.getBlock(hash);
+            return new BlockchainDashboardBlockResponse(...);
+        }))
+        .toList();
+
+List<BlockchainDashboardBlockResponse> blocks = futures.stream()
+        .map(CompletableFuture::join)
+        .sorted(Comparator.comparingLong(BlockchainDashboardBlockResponse::height).reversed())
+        .toList();
+```
+
+### 3-3. Lotto API 병렬 처리 적용
+`lotto_overview`와 `lotto_entries`에서 실행되는 복수의 RPC 및 DB 조회를 병렬화해 `@Transactional` 유지 시간을 최소화한다.
+```java
+// CompletableFuture를 사용하여 의존성이 없는 RPC 호출 병렬 실행
+var balancesFuture = CompletableFuture.supplyAsync(() -> jackpotChainRpcClient.getBalances(address));
+var poolFuture = CompletableFuture.supplyAsync(() -> jackpotChainRpcClient.getJackpotPool());
+var infoFuture = CompletableFuture.supplyAsync(() -> jackpotChainRpcClient.getLottoInfo());
+
+// 모두 완료될 때까지 대기
+CompletableFuture.allOf(balancesFuture, poolFuture, infoFuture).join();
+
+var balances = balancesFuture.get();
+var jackpotPool = poolFuture.get();
+var lottoInfo = infoFuture.get();
+```
+
+---
+
+## 4. 단계별 측정 절차
+
+1. **테스트 데이터 준비**: `perf/setup/refresh_tokens.py`를 실행하여 15분 수명의 JWT 토큰 갱신.
+2. **부하 시나리오 실행**: `k6` 환경에서 `VU` 수치를 200, 500, 1000으로 조정하며 각 측정을 수행.
+3. **결과 기록**: `perf/docs/results.md` 및 JSON 로깅 파일에 p95 지연 시간 및 HTTP 실패율(특히 500 에러) 기록. 
+4. **분석**: 가상 스레드 병렬화(Phase 3)가 HikariPool 500 에러를 얼마나 감소시키는지 파악 후, 캐시 온전 적용(Phase 4)으로 마무리 성능 비교.
+
+| 단계 | 테스트 환경 | 대상 VU | 예상 효과 (p95 / 실패율) |
+|---|---|---|---|
+| Phase 3 | 가상 스레드 병렬화 (Cache OFF) | 200 / 500 / 1000 | I/O 블로킹 스레드 반환, HikariPool 점유 시간 단축 기대 (p95 대폭 단축) |
+| Phase 4 | 가상 스레드 병렬화 (Cache ON) | 200 / 500 / 1000 | 완전 최적화 상태, 1000VU 붕괴 극복 및 안정적 응답 기대 |
