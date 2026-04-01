@@ -9,6 +9,8 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 import java.util.concurrent.TimeUnit;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
 
 import ssatto.BE_ssatto.domain.auth.exception.AuthForbiddenException;
 import ssatto.BE_ssatto.domain.auth.util.WalletAuthCrypto;
@@ -355,13 +357,19 @@ public class LottoService {
      */
     @Transactional(readOnly = true)
     public LottoEntriesResponse getEntries(String authenticatedWalletAddress, String address, String status) {
+        return getEntries(authenticatedWalletAddress, address, status, 0, 20);
+    }
+
+    @Transactional(readOnly = true)
+    public LottoEntriesResponse getEntries(String authenticatedWalletAddress, String address, String status, int page, int size) {
         validateAddress(address);
         validateWalletSubject(authenticatedWalletAddress, address);
 
+        Pageable pageable = PageRequest.of(page, Math.min(size, 100));
         LottoEntryStatus entryStatus = parseEntryStatus(status);
         List<LottoEntry> entries = entryStatus == null
-            ? lottoEntryRepository.findByWalletAddressOrderByCreatedAtDesc(address)
-            : lottoEntryRepository.findByWalletAddressAndStatusOrderByCreatedAtDesc(address, entryStatus);
+            ? lottoEntryRepository.findByWalletAddressWithCommitTxOrderByCreatedAtDesc(address, pageable).getContent()
+            : lottoEntryRepository.findByWalletAddressAndStatusWithCommitTxOrderByCreatedAtDesc(address, entryStatus, pageable).getContent();
         Long currentHeight = jackpotPoolRepository.findById(1L)
             .map(JackpotPool::getLastSyncedHeight)
             .orElse(0L);

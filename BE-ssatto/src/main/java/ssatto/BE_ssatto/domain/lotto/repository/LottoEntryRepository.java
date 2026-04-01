@@ -3,6 +3,8 @@ package ssatto.BE_ssatto.domain.lotto.repository;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 import ssatto.BE_ssatto.domain.lotto.entity.LottoEntry;
 import ssatto.BE_ssatto.domain.lotto.entity.LottoEntryStatus;
 
@@ -30,6 +32,12 @@ public interface LottoEntryRepository extends JpaRepository<LottoEntry, Long> {
      * @return 최신순 로또 기록 페이지
      */
     Page<LottoEntry> findByWalletAddressOrderByCreatedAtDesc(String walletAddress, Pageable pageable);
+
+    @Query("SELECT e FROM LottoEntry e JOIN FETCH e.commitTransaction WHERE e.wallet.address = :address ORDER BY e.createdAt DESC")
+    Page<LottoEntry> findByWalletAddressWithCommitTxOrderByCreatedAtDesc(@Param("address") String address, Pageable pageable);
+
+    @Query("SELECT e FROM LottoEntry e JOIN FETCH e.commitTransaction WHERE e.wallet.address = :address AND e.status = :status ORDER BY e.createdAt DESC")
+    Page<LottoEntry> findByWalletAddressAndStatusWithCommitTxOrderByCreatedAtDesc(@Param("address") String address, @Param("status") LottoEntryStatus status, Pageable pageable);
 
     /**
      * 지갑 주소 기준으로 로또 참여 기록을 최신순 조회한다.
