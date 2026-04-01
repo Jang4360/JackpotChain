@@ -34,7 +34,7 @@ public class BlockchainSyncScheduler {
      * 예외를 catch하지 않으면 스케줄러 스레드가 종료되어 이후 동기화가 중단되므로
      * 반드시 try-catch로 보호한다.
      */
-    @Scheduled(fixedDelay = 5000)
+    @Scheduled(fixedDelay = 10000)
     public void syncBlockchain() {
         try {
             blockchainReadModelSyncService.syncToTip();

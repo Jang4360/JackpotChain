@@ -59,7 +59,7 @@
 
 ### 성능
 
-- `blockHash`, `block`, `dashboard`에 `@Cacheable`이 적용되어 있다
+- `blockHash`, `block`, `dashboard`, `lotto-overview`에 `@Cacheable`이 적용되어 있다
 - 로또 개요와 대시보드 최근 블록 조회는 `CompletableFuture`로 fan-out 한다
 - 채굴 목록과 지갑 활동 목록은 DB 인덱스 기반 페이지네이션으로 조회한다
 
@@ -99,7 +99,23 @@
 | `POST /v1/lotto/commit` | `LottoService.commit` | `sendrawtransaction(signedTxHex)` |
 | `POST /v1/lotto/claim` | `LottoService.claim` | `getblockcount`, `sendrawtransaction(signedTxHex)` |
 
-### 3. MQ 기반 블록 수신 경로
+### 3. DB Read/Write 스케줄러 및 방파제 기반 경로
+
+해당 API들은 블록체인 노드를 전혀 호출하지 않으며, 오프체인 통신을 차단하고 오직 **PostgreSQL DB**와만 단독으로 통신한다. 즉 백엔드의 스케줄러(`BlockchainSyncScheduler`)나 MQ 모델이 백그라운드에서 주기적으로 노드 상태를 읽어 DB를 업데이트(10초 단위) 해두면, 프론트가 그 DB를 가져다 쓰는 **스케줄러 기반 API**들이다.
+
+**[DB READ] (커넥션 풀 100개 증설의 방파제 혜택을 온전히 받는 API)**
+- `GET /v1/wallet/{address}/activities` : 지갑 입출금 내역 조회
+- `GET /v1/mining/blocks` : 채굴 블록 목록 조회
+- `GET /v1/lotto/entries`, `/result` : 로또 참여 내역 및 결과 조회
+- `GET /v1/lotto/ranking` : 로또 당첨금 랭킹 조회
+- `GET /v1/learning/...` : 학습 진도 및 리포트 조회
+
+**[DB WRITE] (프론트 렌더링을 위해 MQ 분산 격리를 포기하고 즉각 응답하는 API)**
+- `POST /v1/wallet` : 신규 지갑 정보 저장
+- `POST /v1/learning/modules/{module}/complete` : 튜토리얼 완료 기록 저장
+- `POST /v1/auth/verify` 등 인증 계열 : 로그인 시 세션 생성 기록 
+
+### 4. MQ 기반 블록 수신 경로
 
 블록체인 노드 이벤트는 HTTP webhook이 아니라 RabbitMQ를 통해 Spring으로 들어온다.
 
@@ -126,7 +142,7 @@
 - 계속 실패하면 `block.sync.queue.dlq`로 이동한다
 - 중복 메시지는 블록 unique 제약으로 방어한다
 
-### 4. Spring 내부 outbox 발행 경로
+### 5. Spring 내부 outbox 발행 경로
 
 백엔드는 자기 내부 이벤트도 outbox 패턴으로 RabbitMQ에 발행한다.
 
@@ -175,9 +191,9 @@
 
 | API | PostgreSQL | Redis | RPC | MQ |
 | --- | --- | --- | --- | --- |
-| `GET /v1/lotto` | 없음 | 없음 | `getbalances`, `getjackpotpool`, `getlottoinfo` | 없음 |
+| `GET /v1/lotto` | 없음 | Spring cache `lotto-overview` | `getbalances`, `getjackpotpool`, `getlottoinfo` | 없음 |
 | `POST /v1/lotto/commit` | 요청 시점 DB 저장 없음 | `lotto:idem:{idempotencyKey}` 24시간 저장 | `sendrawtransaction` | MQ를 거치지 않고 즉시 RPC 제출, 이후 체인 포함 결과가 block sync에서 `transaction`, `lotto_entry`, `wallet_activity`로 반영 |
-| `POST /v1/lotto/claim` | `lotto_entry` 조회만 수행, 요청 시점 DB update 없음 | 없음 | `getblockcount`, `sendrawtransaction` | MQ를 거치지 않고 즉시 RPC 제출, 이후 체인 포함 결과가 block sync에서 `transaction`, `lotto_entry`, `wallet_activity`, `lotto_ranking`으로 반영 |
+| `POST /v1/lotto/claim` | `lotto_entry` 조회만 수행, 요청 시점 DB update 없음 | `lotto:idem:claim:{commitHash}` 24시간 저장 | `getblockcount`, `sendrawtransaction` | MQ를 거치지 않고 즉시 RPC 제출, 이후 체인 포함 결과가 block sync에서 `transaction`, `lotto_entry`, `wallet_activity`, `lotto_ranking`으로 반영 |
 | `GET /v1/lotto/entries` | `syncToTip()` 후 `lotto_entry` 조회 | 없음 | `getblockcount` | 필요 시 누락 블록을 MQ 없이 직접 끌어와 sync |
 | `GET /v1/lotto/entries/{commitHash}/result` | `syncToTip()` 후 `lotto_entry` 조회 | 없음 | `getblockcount`, 필요 시 `getblockhash` | 위와 동일 |
 | `GET /v1/lotto/entries/{commitHash}/claim-context` | `syncToTip()` 후 `lotto_entry` 조회 | 없음 | `getblockcount`, `lottocheckresult`, `listpoolunspent` | 위와 동일 |
@@ -235,9 +251,9 @@
 
 ### 2. 로또 멱등성 키
 
-- key 패턴: `lotto:idem:{idempotencyKey}`
-- writer: `LottoService.commit`
-- reader: `LottoService.commit`
+- key 패턴: `lotto:idem:{idempotencyKey}` (commit), `lotto:idem:claim:{commitHash}` (claim)
+- writer: `LottoService.commit`, `LottoService.claim`
+- reader: `LottoService.commit`, `LottoService.claim`
 - TTL: 24시간
 
 ### 3. RPC fallback cache
@@ -253,6 +269,10 @@
   - `blockHash`: 10분
   - `block`: 10분
   - `dashboard`: 3초
+  - `lotto-overview`: 45초
+  - `wallet-balance`: 60초 (강제 만료 로직 포함)
+  - `exchangeInfo`: 1시간 (1000VU 튜닝 추가)
+  - `mempool`: 3초 (1000VU 튜닝 추가)
 
 ## 실제 JSON-RPC 메서드 매핑
 
@@ -284,6 +304,29 @@
 - 일부 read model 갱신은 백그라운드만이 아니라 로또 조회 API 내부 `syncToTip()`로도 수행된다
 - `wallet_activity`는 현재 transfer, mining 이벤트를 실제로 적재하지 않는다
 
+## 1000VU 백엔드 성능 최적화 사항 (2026-04-01 반영)
+
+1000명의 동시 접속 사용자 트래픽을 병목 없이 감당하기 위해 기존 로직을 최적화하고 아키텍처를 개선했다.
+
+### 1. 하이브리드 커넥션 제어 (HikariCP 100 풀 확장)
+단발성 조회가 몰릴 때 DB 커넥션 획득 대기로 인한 `Timeout`을 방지하기 위해 `application-prod.yml`과 `local`의 `maximum-pool-size` 및 `minimum-idle`을 `100`으로 무광폭 확장하여 즉각적인 다수의 READ 응답을 보장하도록 튜닝했다.
+
+### 2. 블록 동기화 스케줄러 부하 최적화
+프론트엔드의 기본 화면 갱신 주기(`intervalMs: 10_000`)에 맞춰 컴포넌트 간 통신 주기를 통일했다. `BlockchainSyncScheduler`의 `fixedDelay`를 기존 5초에서 10초로 연장하여, 낭비되는 Blockchain Node RPC 질의를 절반으로 축소시켰다.
+
+### 3. Direct RPC Read API의 캐싱 전면 방어 전략
+다수의 유저가 실시간 조회를 요청할 때 노드가 과부하에 빠지지 않도록 핵심 2번 API(`Direct RPC Read`)군에 강력한 `@Cacheable` 방어벽을 추가했다.
+- `GET /v1/exchange/info`: 거의 변하지 않는 정적 데이터이므로 1시간 TTL
+- `GET /v1/blockchain/mempool/transactions`: 잦은 갱신이 일어나지만 트래픽 오버플로우 방지가 우선이므로 3초 TTL
+
+### 🤔 아키텍처적 시도 및 적용 보류 (RabbitMQ 비동기 쓰기 지연/Write-Behind)
+- **첫 번째 목표**: 1000명이 동시에 쏟아붓는 WRITE API 요청들이 100개의 HikariCP 커넥션을 전부 물고 늘어져 애먼 조회를 마비시키는 현상을 피하고자, `Auth`, `Learning`, `Wallet` 컨트롤러의 DB Write 요청을 트랜잭션 없이 RabbitMQ(`HTTP 202 Accepted`)로 격리 전송하려고 설계했다.
+- **고민 및 결정 (구현 취소)**
+1. `POST /v1/auth/verify`: 프론트엔드는 이 API의 응답으로 당장 JWT 인증 토큰을 받아야만 유저를 로그인 상태로 만들 수 있습니다.
+2. `POST /v1/learning/report/generate`: 클릭하자마자 당장 방금 생성된 평가 리포트 데이터를 화면에 렌더링해야 합니다.
+3. `POST /v1/wallet`: 가입과 동시에 즉시 생성된 내 지갑 데이터와 온보딩 완료 여부를 화면에 띄워줘야 합니다.
+- 만약 순수 아키텍처 최적화 욕심에 이들을 강제로 `202 Accepted(No body)` 응답을 뱉는 비동기로 전환할 경우, **프론트엔드의 화면 상태가 꼬이고 로그인 렌더링이 완전 붕괴되는 치명적인 크리티컬 에러**가 발생한다는 것을 깨달았다. 결국 무리한 상태 분리로 UX를 해치기보다, **미리 늘려놓은 훌륭한 100개짜리 풀 사이즈의 물리적 방어력에 맡겨서 동기 통신을 유지하는 것이 가장 합리적인 시스템 설계**라고 판단하여 도입을 보류하였다.
+
 ## 정리
 
-이 문서는 `BE-ssatto`의 controller, service, entity, migration, Redis 사용처, RabbitMQ 설정, JSON-RPC 클라이언트 구현을 기준으로 다시 작성했다. 이후 코드가 변경되면 이전 설계 문서를 참고하기보다 같은 소스 기준으로 다시 동기화하는 것이 안전하다.
+이 문서는 `BE-ssatto`의 controller, service, entity, migration, Redis 사용처, RabbitMQ 설정, JSON-RPC 클라이언트 구현, 그리고 1000VU 최적화 아키텍처의 철학을 기준으로 작성 및 보완되었다. 이후 코드가 변경되면 이전 설계 문서를 참고하기보다 같은 소스 기준으로 다시 동기화하길 권장한다.

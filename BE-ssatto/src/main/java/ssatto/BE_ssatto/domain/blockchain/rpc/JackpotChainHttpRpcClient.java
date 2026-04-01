@@ -436,6 +436,7 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
      *
      * @return mempool 트랜잭션 수
      */
+    @Cacheable(value = "mempool", key = "'count'")
     @Override
     public int getMempoolTransactionCount() {
         JsonNode resultNode = invokeRead("getmempoolinfo", List.of());
@@ -472,6 +473,7 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
      *
      * @return 교환 정보
      */
+    @Cacheable(value = "exchangeInfo", key = "'all'")
     @Override
     public JackpotChainExchangeInfo getExchangeInfo() {
         JsonNode resultNode = invokeRead("getexchangeinfo", List.of());
@@ -486,6 +488,7 @@ public class JackpotChainHttpRpcClient implements JackpotChainRpcClient {
      *
      * @return txId → 항목 맵
      */
+    @Cacheable(value = "mempool", key = "'raw'")
     @Override
     public Map<String, MempoolTransactionEntry> getRawMempool() {
         JsonNode responseNode = invokeRead("getrawmempool", List.of(true));

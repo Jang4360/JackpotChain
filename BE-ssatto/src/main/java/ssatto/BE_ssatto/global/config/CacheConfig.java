@@ -50,7 +50,10 @@ public class CacheConfig {
                 "lotto-overview", base.entryTtl(Duration.ofSeconds(45)),
                 // 지갑 잔액: BlockSyncListener 새 블록 이벤트에서 allEntries evict,
                 // RabbitMQ 장애 시 최대 60초 stale 후 TTL 만료로 자동 갱신
-                "wallet-balance", base.entryTtl(Duration.ofSeconds(60))
+                "wallet-balance", base.entryTtl(Duration.ofSeconds(60)),
+                // 1000VU 튜닝 추가 캐시
+                "exchangeInfo",   base.entryTtl(Duration.ofHours(1)),
+                "mempool",        base.entryTtl(Duration.ofSeconds(3))
             ))
             .build();
     }
