@@ -31,7 +31,7 @@ export default function () {
         walletColor: 'BLUE'
     });
 
-    const res = http.post(`${BASE_URL}/api/v1/wallet`, payload, {
+    const res = http.post(`${BASE_URL}/v1/wallet`, payload, {
         headers: {
             'Content-Type': 'application/json',
         },

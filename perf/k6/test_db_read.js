@@ -31,7 +31,7 @@ export default function () {
     const wallet = wallets[Math.floor(Math.random() * wallets.length)];
 
     // DB Read 중심 API: 로터리 참여 내역 조회
-    const res = http.get(`${BASE_URL}/api/v1/lotto/entries?address=${wallet.address}&page=0&size=20`, {
+    const res = http.get(`${BASE_URL}/v1/lotto/entries?address=${wallet.address}&page=0&size=20`, {
         headers: {
             'Authorization': `Bearer ${wallet.accessToken}`,
         },

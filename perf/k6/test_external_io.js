@@ -22,7 +22,7 @@ export const options = {
 const BASE_URL = __ENV.BASE_URL || 'http://localhost:13000';
 
 export default function () {
-    const res = http.get(`${BASE_URL}/api/v1/blockchain/dashboard?limit=1`);
+    const res = http.get(`${BASE_URL}/v1/blockchain/dashboard?limit=1`);
 
     check(res, {
         'status is 200': (r) => r.status === 200,
