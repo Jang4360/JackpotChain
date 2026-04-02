@@ -15,12 +15,14 @@ export interface ApiResponse<T> {
 export class ApiError extends Error {
   readonly status: number;
   readonly code?: string | number;
+  readonly retryAfterSeconds?: number;
 
-  constructor(message: string, status: number, code?: string | number) {
+  constructor(message: string, status: number, code?: string | number, retryAfterSeconds?: number) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -29,6 +31,20 @@ function buildHeaders(token?: string): HeadersInit {
     Accept: "application/json",
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
   };
+}
+
+function parseRetryAfterSeconds(response: Response): number | undefined {
+  const rawValue = response.headers.get("Retry-After");
+  if (!rawValue) {
+    return undefined;
+  }
+
+  const seconds = Number.parseInt(rawValue, 10);
+  if (Number.isNaN(seconds) || seconds < 0) {
+    return undefined;
+  }
+
+  return seconds;
 }
 
 /**
@@ -48,6 +64,7 @@ export async function getJson<T>(path: string, signal?: AbortSignal, token?: str
       payload?.message ?? `API request failed: ${response.status}`,
       response.status,
       payload?.code,
+      parseRetryAfterSeconds(response),
     );
   }
 
@@ -84,6 +101,7 @@ export async function postJson<T, B>(
       payload?.message ?? `API request failed: ${response.status}`,
       response.status,
       payload?.code,
+      parseRetryAfterSeconds(response),
     );
   }
 

@@ -13,10 +13,12 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import ssatto.BE_ssatto.domain.wallet.exception.WalletActivitiesOverloadedException;
 
 import static org.hamcrest.Matchers.nullValue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -80,6 +82,19 @@ class GlobalExceptionHandlerTest {
     }
 
     /**
+     * 과부하 거절 예외가 Retry-After 헤더와 함께 503으로 매핑되는지 확인한다.
+     */
+    @Test
+    void overloadExceptionReturnsRetryAfterHeader() throws Exception {
+        mockMvc.perform(get("/test-exception/overload"))
+            .andExpect(status().isServiceUnavailable())
+            .andExpect(header().string("Retry-After", "2"))
+            .andExpect(jsonPath("$.code").value(503))
+            .andExpect(jsonPath("$.message").value("현재 요청이 많아 활동 내역 조회를 잠시 제한합니다. 잠시 후 다시 시도해 주세요."))
+            .andExpect(jsonPath("$.data").value(nullValue()));
+    }
+
+    /**
      * 예외 처리 분기를 유도하는 테스트용 컨트롤러이다.
      */
     @RestController
@@ -107,6 +122,14 @@ class GlobalExceptionHandlerTest {
         @GetMapping("/unhandled")
         void unhandled() {
             throw new IllegalStateException("boom");
+        }
+
+        /**
+         * 과부하 거절 예외를 발생시킨다.
+         */
+        @GetMapping("/overload")
+        void overload() {
+            throw new WalletActivitiesOverloadedException(2L, "test");
         }
     }
 

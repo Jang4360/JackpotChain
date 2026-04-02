@@ -3,12 +3,14 @@ package ssatto.BE_ssatto.global.exception;
 import jakarta.validation.ConstraintViolationException;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import ssatto.BE_ssatto.domain.wallet.exception.WalletActivitiesOverloadedException;
 import ssatto.BE_ssatto.global.logging.LoggingEventType;
 import ssatto.BE_ssatto.global.logging.LoggingFields;
 import ssatto.BE_ssatto.global.logging.LoggingUtils;
@@ -23,6 +25,35 @@ import java.util.stream.Collectors;
 @Slf4j
 @RestControllerAdvice
 public class GlobalExceptionHandler {
+
+    /**
+     * 읽기 과부하로 인한 조기 거절을 503 + Retry-After 응답으로 처리한다.
+     *
+     * @param exception 과부하 거절 예외
+     * @return 공통 포맷으로 감싼 에러 응답
+     */
+    @ExceptionHandler(WalletActivitiesOverloadedException.class)
+    public ResponseEntity<ApiResponse<Void>> handleWalletActivitiesOverloadedException(
+        WalletActivitiesOverloadedException exception,
+        HttpServletRequest request
+    ) {
+        LoggingUtils.withFields(Map.of(
+            LoggingFields.EVENT_TYPE, LoggingEventType.BUSINESS_EXCEPTION.name(),
+            LoggingFields.ERROR_CODE, ErrorCode.COMMON_SERVICE_UNAVAILABLE.name(),
+            LoggingFields.STATUS, ErrorCode.COMMON_SERVICE_UNAVAILABLE.getHttpStatus().value(),
+            LoggingFields.URI, request.getRequestURI(),
+            LoggingFields.METHOD, request.getMethod(),
+            LoggingFields.EXCEPTION, exception.getClass().getSimpleName()
+        ), () -> log.warn("wallet activities request rejected by overload guard"));
+
+        return ResponseEntity
+            .status(ErrorCode.COMMON_SERVICE_UNAVAILABLE.getHttpStatus())
+            .header(HttpHeaders.RETRY_AFTER, String.valueOf(exception.getRetryAfterSeconds()))
+            .body(ApiResponse.error(
+                ErrorCode.COMMON_SERVICE_UNAVAILABLE.getHttpStatus().value(),
+                exception.getMessage()
+            ));
+    }
 
     /**
      * 스택 트레이스 없이 비즈니스 예외를 처리한다.

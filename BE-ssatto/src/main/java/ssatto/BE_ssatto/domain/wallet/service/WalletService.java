@@ -51,6 +51,7 @@ public class WalletService {
 
     private final WalletRepository walletRepository;
     private final WalletActivityRepository walletActivityRepository;
+    private final WalletActivitiesReadGuard walletActivitiesReadGuard;
     private final JackpotChainRpcClient jackpotChainRpcClient;
     private final WalletAuthCrypto walletAuthCrypto;
 
@@ -171,6 +172,7 @@ public class WalletService {
         validateAddress(address);
         validateWalletSubject(authenticatedWalletAddress, address);
         validatePageSize(size);
+        walletActivitiesReadGuard.assertRequestAllowed();
         walletRepository.findByAddress(address)
             .orElseThrow(WalletNotFoundException::new);
 

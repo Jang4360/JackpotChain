@@ -1,4 +1,4 @@
-import { getJson, postJson } from "../lib/api";
+import { ApiError, getJson, postJson } from "../lib/api";
 
 export interface RegisterWalletRequest {
   address: string;
@@ -75,6 +75,7 @@ export function getWalletActivities(
   cursor?: number | null,
   size = 20,
   type?: WalletActivityItem["type"] | "ALL",
+  signal?: AbortSignal,
 ) {
   const params = new URLSearchParams({
     size: String(size),
@@ -87,9 +88,97 @@ export function getWalletActivities(
     params.set("type", type);
   }
 
-  return getJson<WalletActivityPage>(`/v1/wallet/${encodeURIComponent(address)}/activities?${params.toString()}`, undefined, token);
+  const path = `/v1/wallet/${encodeURIComponent(address)}/activities?${params.toString()}`;
+  return getWalletActivitiesWithRetry(path, signal, token);
 }
 
 export function getWalletUtxos(address: string, token: string) {
   return getJson<WalletUtxoListResponse>(`/v1/wallet/${encodeURIComponent(address)}/utxos`, undefined, token);
+}
+
+const WALLET_READ_MAX_RETRIES = 2;
+const WALLET_READ_RETRYABLE_STATUS = new Set([429, 503]);
+const WALLET_READ_BASE_DELAY_MS = 300;
+const WALLET_READ_JITTER_MS = 100;
+
+async function getWalletActivitiesWithRetry(
+  path: string,
+  signal?: AbortSignal,
+  token?: string,
+): Promise<WalletActivityPage> {
+  let attempt = 0;
+
+  while (true) {
+    throwIfAborted(signal);
+
+    try {
+      return await getJson<WalletActivityPage>(path, signal, token);
+    } catch (error) {
+      if (!shouldRetryWalletActivities(error, attempt, signal)) {
+        throw error;
+      }
+
+      const delayMs = calculateRetryDelayMs(error, attempt);
+      await sleepWithAbort(delayMs, signal);
+      attempt += 1;
+    }
+  }
+}
+
+function shouldRetryWalletActivities(
+  error: unknown,
+  attempt: number,
+  signal?: AbortSignal,
+): error is ApiError {
+  if (signal?.aborted) {
+    return false;
+  }
+
+  if (!(error instanceof ApiError)) {
+    return false;
+  }
+
+  if (!WALLET_READ_RETRYABLE_STATUS.has(error.status)) {
+    return false;
+  }
+
+  return attempt < WALLET_READ_MAX_RETRIES;
+}
+
+function calculateRetryDelayMs(error: ApiError, attempt: number): number {
+  const retryAfterMs = (error.retryAfterSeconds ?? 0) * 1000;
+  const exponentialDelayMs = WALLET_READ_BASE_DELAY_MS * (2 ** attempt);
+  const jitterMs = Math.floor(Math.random() * WALLET_READ_JITTER_MS);
+  return Math.max(retryAfterMs, exponentialDelayMs) + jitterMs;
+}
+
+function throwIfAborted(signal?: AbortSignal) {
+  if (signal?.aborted) {
+    throw new DOMException("The operation was aborted.", "AbortError");
+  }
+}
+
+function sleepWithAbort(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    return new Promise((resolve) => globalThis.setTimeout(resolve, delayMs));
+  }
+
+  if (signal.aborted) {
+    throwIfAborted(signal);
+  }
+
+  return new Promise((resolve, reject) => {
+    const timeoutId = globalThis.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, delayMs);
+
+    const onAbort = () => {
+      globalThis.clearTimeout(timeoutId);
+      signal.removeEventListener("abort", onAbort);
+      reject(new DOMException("The operation was aborted.", "AbortError"));
+    };
+
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }

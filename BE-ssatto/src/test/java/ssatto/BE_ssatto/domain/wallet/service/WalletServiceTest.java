@@ -16,7 +16,6 @@ import ssatto.BE_ssatto.domain.blockchain.rpc.JackpotChainBalances;
 import ssatto.BE_ssatto.domain.blockchain.rpc.JackpotChainOnboardingReward;
 import ssatto.BE_ssatto.domain.blockchain.rpc.JackpotChainRpcClient;
 import ssatto.BE_ssatto.domain.blockchain.rpc.JackpotChainUnspentOutput;
-import ssatto.BE_ssatto.domain.blockchain.service.BlockchainReadModelSyncService;
 import ssatto.BE_ssatto.domain.wallet.dto.CreateWalletRequest;
 import ssatto.BE_ssatto.domain.wallet.dto.WalletListResponse;
 import ssatto.BE_ssatto.domain.wallet.entity.Wallet;
@@ -56,7 +55,7 @@ class WalletServiceTest {
     private WalletAuthCrypto walletAuthCrypto;
 
     @Mock
-    private BlockchainReadModelSyncService blockchainReadModelSyncService;
+    private WalletActivitiesReadGuard walletActivitiesReadGuard;
 
     @InjectMocks
     private WalletService walletService;
@@ -203,7 +202,7 @@ class WalletServiceTest {
         assertThat(response.activities()).hasSize(1);
         assertThat(response.activities().getFirst().txId()).isEqualTo("tx-001");
         assertThat(response.activities().getFirst().potAmount()).isEqualTo(-100_000_000L);
-        verify(blockchainReadModelSyncService).syncToTip();
+        verify(walletActivitiesReadGuard).assertRequestAllowed();
     }
 
     @Test

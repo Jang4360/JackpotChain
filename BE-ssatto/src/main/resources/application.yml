@@ -97,3 +97,11 @@ logging:
   level:
     root: INFO
     ssatto.BE_ssatto: INFO
+
+wallet:
+  activities:
+    overload:
+      enabled: ${WALLET_ACTIVITIES_OVERLOAD_ENABLED:true}
+      active-threshold-ratio: ${WALLET_ACTIVITIES_OVERLOAD_ACTIVE_THRESHOLD_RATIO:0.95}
+      pending-threshold: ${WALLET_ACTIVITIES_OVERLOAD_PENDING_THRESHOLD:1}
+      retry-after-seconds: ${WALLET_ACTIVITIES_OVERLOAD_RETRY_AFTER_SECONDS:1}

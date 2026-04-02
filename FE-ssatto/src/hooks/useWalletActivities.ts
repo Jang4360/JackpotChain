@@ -20,12 +20,12 @@ export function useWalletActivities(
     intervalMs,
     initialData: [],
     errorFallback: "wallet-activities-load-failed",
-    queryFn: async () => {
+    queryFn: async (signal) => {
       if (!address || !token) {
         return [];
       }
 
-      const page = await getWalletActivities(address, token);
+      const page = await getWalletActivities(address, token, undefined, 20, undefined, signal);
       return mapWalletActivities(page);
     },
   });
