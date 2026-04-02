@@ -3,6 +3,7 @@ package ssatto.BE_ssatto.domain.wallet.service;
 import com.zaxxer.hikari.HikariDataSource;
 import com.zaxxer.hikari.HikariPoolMXBean;
 import io.micrometer.core.instrument.MeterRegistry;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import ssatto.BE_ssatto.domain.wallet.config.WalletActivitiesOverloadProperties;
 import ssatto.BE_ssatto.domain.wallet.exception.WalletActivitiesOverloadedException;
@@ -29,6 +30,7 @@ public class WalletActivitiesReadGuard {
 
     private volatile long openUntilEpochMillis;
 
+    @Autowired
     public WalletActivitiesReadGuard(
         DataSource dataSource,
         WalletActivitiesOverloadProperties properties,
