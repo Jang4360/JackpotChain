@@ -415,6 +415,323 @@ app 2대 + round robin은 성공 처리량 자체는 baseline보다 약간 올�
 4. Prometheus scrape target에 app A/B 추가
 5. 같은 k6 스크립트로 재측정
 
+## 13. Phase 2-2: App 2대 + RR + pool 45 + pending 400 결과
+
+### 13.1 실행 조건
+
+- backend 2대: `jc-spring-dev-a`, `jc-spring-dev-b`
+- nginx round robin: `jc-nginx-rr-dev`
+- 각 backend 설정:
+  - `DB_POOL_MAX_SIZE = 45`
+  - `WALLET_ACTIVITIES_OVERLOAD_ENABLED = true`
+  - `WALLET_ACTIVITIES_OVERLOAD_PENDING_THRESHOLD = 400`
+  - `WALLET_ACTIVITIES_OVERLOAD_CLOSE_PENDING_THRESHOLD = 80`
+
+### 13.2 k6 요약
+
+- 전체 요청 수: `522,176`
+- 성공 요청 수: `259,442`
+- 성공률: `49.68%`
+- 실패율: `50.31%`
+- 성공 처리량: `562.80 req/s`
+- 성공 요청 `p95`: `2.10s`
+- controlled reject `503` 비율: `39.47%`
+- timeout 비율: `7.58%`
+
+### 13.3 비교
+
+| 항목 | baseline | overload 2차 | app2 + rr | app2 + rr + pool45 |
+|---|---:|---:|---:|---:|
+| 성공 처리량 | `648.12 req/s` | `423.77 req/s` | `684.50 req/s` | `562.80 req/s` |
+| 성공 요청 p95 | `3.83s` | `1.91s` | `4.26s` | `2.10s` |
+| controlled reject 503 | `0%` | `71.19%` | `0%` | `39.47%` |
+| timeout 비율 | `1.87%` | `0%` | `20.23%` | `7.58%` |
+| 주 실패 형태 | `500 + 일부 timeout` | 대부분 `503` | 대부분 timeout | `503 + timeout` 혼합 |
+
+### 13.4 해석
+
+이 실험은 방향성은 맞았지만, 최종 채택값으로는 부족하다.
+
+좋아진 점:
+
+- app2 + rr 대비 timeout이 `20.23% -> 7.58%`로 크게 감소
+- 성공 요청 `p95`가 `4.26s -> 2.10s`로 크게 개선
+- `503`이 다시 등장하면서 timeout 일부를 controlled failure로 전환
+
+나빠진 점:
+
+- 성공 처리량이 `684.50 -> 562.80 req/s`로 감소
+- 성공률도 `67.90% -> 49.68%`로 감소
+
+즉 현재 설정은 **"느린 timeout 중심" 상태를 "더 빠른 503 + 일부 timeout" 상태로 바꾸는 데는 성공했지만, 처리량 손실이 아직 크다.**
+
+### 13.5 왜 성공률이 더 떨어졌는가
+
+이유는 명확하다.
+
+1. `DB_POOL_MAX_SIZE = 45`로 줄이면서 DB 경쟁은 완화했다
+2. 동시에 `pending-threshold = 400`으로 fail-fast가 더 빨리 개입했다
+3. 그 결과 timeout은 줄었지만, 일부 요청이 `503`으로 더 빨리 잘렸다
+4. 성공 요청 품질은 좋아졌지만, 성공 요청 수는 감소했다
+
+즉 이번 결과는 **availability 일부를 희생해서 latency와 timeout을 개선한 상태**다.
+
+### 13.6 현재 시점 판단
+
+현재까지의 실험 결과를 기준으로 보면:
+
+- 단일 인스턴스 + overload 2차:
+  - latency 안정
+  - timeout/500 억제
+  - 처리량 낮음
+- app2 + rr:
+  - 처리량 최대
+  - timeout 너무 높음
+- app2 + rr + pool45:
+  - latency 개선
+  - timeout 완화
+  - 처리량은 중간
+
+즉 세 가지 중 완전히 우월한 설정은 아직 없다.
+
+### 13.7 다음 선택지
+
+다음 단계는 두 갈래 중 하나다.
+
+#### 선택지 A. app2 + rr에서 중간값 추가 튜닝
+
+추천값:
+
+- `DB_POOL_MAX_SIZE = 45`
+- `WALLET_ACTIVITIES_OVERLOAD_PENDING_THRESHOLD = 600`
+- `WALLET_ACTIVITIES_OVERLOAD_CLOSE_PENDING_THRESHOLD = 120`
+
+의도:
+
+- `400`은 너무 빨리 자르고
+- `1200`은 너무 늦게 자르므로
+- 그 중간값에서 timeout과 503의 균형점을 찾는다
+
+이 방향은 가장 현실적인 다음 실험이다.
+
+#### 선택지 B. 구조적 한계 인정 후 자원 분리
+
+현재 모든 것이 같은 단일 EC2에 있으므로,
+
+- app를 2대로 늘려도
+- DB와 CPU를 결국 공유한다
+
+따라서 더 큰 개선이 필요하면:
+
+- backend를 별도 EC2로 분리하거나
+- DB를 별도 자원으로 분리해야 한다
+
+### 13.8 권장 결론
+
+지금 시점에서는 **app2 + rr + pool45 + pending600 정도의 중간값 실험을 한 번 더 해보고**, 그 결과가 baseline을 명확히 넘지 못하면 구조 분리 단계로 넘어가는 것이 맞다.
+
+## 14. Phase 2-3: App 2대 + RR + pool 45 + pending 600 결과
+
+### 14.1 실행 조건
+
+- backend 2대: `jc-spring-dev-a`, `jc-spring-dev-b`
+- nginx round robin: `jc-nginx-rr-dev`
+- 각 backend 설정:
+  - `DB_POOL_MAX_SIZE = 45`
+  - `WALLET_ACTIVITIES_OVERLOAD_ENABLED = true`
+  - `WALLET_ACTIVITIES_OVERLOAD_PENDING_THRESHOLD = 600`
+  - `WALLET_ACTIVITIES_OVERLOAD_CLOSE_PENDING_THRESHOLD = 120`
+
+### 14.2 k6 요약
+
+- 전체 요청 수: `490,402`
+- 성공 요청 수: `273,893`
+- 성공률: `55.85%`
+- 실패율: `44.14%`
+- 성공 처리량: `594.28 req/s`
+- 성공 요청 `p95`: `2.31s`
+- controlled reject `503` 비율: `22.44%`
+- timeout 비율: `15.65%`
+
+### 14.3 비교
+
+| 항목 | baseline | overload 2차 | app2 + rr | app2 + rr + pool45/p400 | app2 + rr + pool45/p600 |
+|---|---:|---:|---:|---:|---:|
+| 성공 처리량 | `648.12 req/s` | `423.77 req/s` | `684.50 req/s` | `562.80 req/s` | `594.28 req/s` |
+| 성공 요청 p95 | `3.83s` | `1.91s` | `4.26s` | `2.10s` | `2.31s` |
+| controlled reject 503 | `0%` | `71.19%` | `0%` | `39.47%` | `22.44%` |
+| timeout 비율 | `1.87%` | `0%` | `20.23%` | `7.58%` | `15.65%` |
+| 주 실패 형태 | `500 + 일부 timeout` | 대부분 `503` | 대부분 timeout | `503 + timeout` 혼합 | timeout 우세 + 일부 `503` |
+
+### 14.4 해석
+
+`pending 600`은 `pending 400`보다 덜 공격적으로 잘랐고, 그 결과:
+
+- 성공 처리량은 `562.80 -> 594.28 req/s`로 일부 회복
+- controlled reject `503`은 `39.47% -> 22.44%`로 감소
+
+하지만 그 대가로:
+
+- timeout이 `7.58% -> 15.65%`로 다시 크게 증가
+- 성공 요청 `p95`도 `2.10s -> 2.31s`로 소폭 악화
+
+즉 `pending 400`과 `pending 600`은 아래처럼 trade-off가 갈린다.
+
+- `400`: 더 빨리 자름, timeout 낮음, 성공 처리량 낮음
+- `600`: 덜 자름, 성공 처리량 조금 회복, timeout 다시 높아짐
+
+### 14.5 현재 시점 결론
+
+이 결과는 중요한 사실을 보여준다.
+
+**app 2대 + round robin + 같은 단일 EC2 + shared DB 구조에서는, threshold만 조정해서 baseline을 명확히 이기는 해를 찾기 어렵다.**
+
+이유:
+
+- `pending`을 낮추면 `503`이 늘고 처리량이 줄어든다
+- `pending`을 높이면 timeout이 다시 늘어난다
+- 결국 병목은 threshold 세밀 조정보다 **shared DB / shared host 자원 한계**에 더 가깝다
+
+### 14.6 무엇이 가장 낫나
+
+현재 실험군을 목적별로 보면:
+
+- 성공 처리량 최대:
+  - `app2 + rr` (`684.50 req/s`)
+  - 하지만 timeout `20.23%`로 품질이 나쁨
+- 성공 요청 품질 최대:
+  - `overload 2차` 또는 `app2 + rr + pool45/p400`
+  - 하지만 처리량 손실이 큼
+- 중간 절충:
+  - `app2 + rr + pool45/p600`
+  - 그러나 baseline 대비 명확한 우세는 아님
+
+즉 "현재 자원 안에서 최선의 균형"은 고를 수 있어도, **모든 지표를 동시에 만족하는 승리 조합은 아직 없다.**
+
+### 14.7 다음 권장 사항
+
+이 시점에서는 threshold 추가 미세조정보다 아래 순서가 더 합리적이다.
+
+1. 실험 결론을 Phase 2까지 정리
+2. 현재 단일 EC2 구조의 한계를 명시
+3. 다음 단계는 자원 분리 실험으로 넘어감
+
+우선순위:
+
+- backend 2대를 별도 compute로 분리
+- 또는 PostgreSQL을 별도 자원으로 분리
+- 가능하면 둘 다 분리
+
+만약 같은 단일 EC2에서 한 번 더 해본다면, 추가 미세조정보다 아래 값 하나만 확인해볼 수 있다.
+
+- `DB_POOL_MAX_SIZE = 35` per instance
+
+하지만 내 판단으로는, 지금부터는 **threshold보다 topology가 더 큰 변수**다.
+
+## 15. 포트폴리오용 비교 정리
+
+### 15.1 어떤 그래프가 가장 의미 있는가
+
+이번 실험은 "최종적으로 몇 % 성공했는가"만 보여주면 메시지가 약하다.  
+실제로는 각 단계가 **무엇을 개선했고 무엇을 희생했는지**가 핵심이다.
+
+포트폴리오에는 아래 3개 그래프 조합을 추천한다.
+
+1. **단계별 성공 처리량 비교**
+   - y축: 성공 처리량(req/s)
+   - x축: 실험 단계
+   - 메시지: 어떤 접근이 실제 유효 처리량을 늘렸는지
+
+2. **단계별 성공 요청 p95 비교**
+   - y축: 성공 요청 p95(s)
+   - x축: 실험 단계
+   - 메시지: 사용자가 실제로 체감하는 지연이 어떻게 바뀌었는지
+
+3. **단계별 실패 유형 분해**
+   - y축: 실패율(%)
+   - x축: 실험 단계
+   - stacked bar 권장
+   - 항목:
+     - controlled reject 503
+     - timeout
+     - 기타 실패(예: baseline의 500)
+   - 메시지: 실패가 "통제되지 않은 장애"에서 "통제된 실패"로 어떻게 바뀌었는지
+
+즉, 이번 실험은 단순히 "성공률" 그래프 하나보다,  
+**처리량 / 사용자 지연 / 실패 형태**를 함께 보여줄 때 가장 설득력이 크다.
+
+### 15.2 그래프용 요약 데이터
+
+| 단계 | 성공 처리량(req/s) | 성공 p95(s) | controlled reject 503(%) | timeout(%) | 기타 실패(추정, %) | 핵심 해석 |
+|---|---:|---:|---:|---:|---:|---|
+| baseline | `648.12` | `3.83` | `0.00` | `1.87` | `19.99` | 500 중심의 uncontrolled failure |
+| overload 2차 | `423.77` | `1.91` | `71.19` | `0.00` | `0.00` | 500/timeout 제거, 대신 과도한 503 |
+| app2 + rr | `684.50` | `4.26` | `0.00` | `20.23` | `11.86` | 처리량은 소폭 증가했지만 timeout 악화 |
+| app2 + rr + pool45/p400 | `562.80` | `2.10` | `39.47` | `7.58` | `3.26` | timeout 완화, 처리량 손실 큼 |
+| app2 + rr + pool45/p600 | `594.28` | `2.31` | `22.44` | `15.65` | `6.05` | 중간 절충안, 하지만 baseline 우세 못 넘김 |
+
+`기타 실패(추정)` 계산식:
+
+- `기타 실패 = 총 실패율 - controlled reject - timeout`
+
+이는 baseline에서 주로 `500` 성격의 실패를 포착하기 위한 값이다.
+
+### 15.3 포트폴리오에 넣기 좋은 핵심 인사이트
+
+#### 인사이트 1. "fail-fast는 처리량 증가 기법이 아니라 장애 형태를 바꾸는 기법이다"
+
+- 단일 인스턴스 baseline은 `500 + timeout` 중심이었다
+- overload 적용 후에는 timeout과 500을 크게 줄일 수 있었다
+- 대신 너무 이르게 개입하면 `503`이 과도하게 증가해 성공 처리량이 줄었다
+
+즉 fail-fast는 "서비스를 더 많이 처리하게 만드는" 도구가 아니라,  
+**무질서한 실패를 통제된 실패로 바꿔 서비스 전체 붕괴를 막는 장치**임을 확인했다.
+
+#### 인사이트 2. "백엔드 인스턴스 수를 늘려도, shared DB와 단일 호스트 한계는 그대로 남는다"
+
+- app 2대 + round robin에서 성공 처리량은 baseline보다 약간 증가했다
+- 하지만 성공 p95는 악화되었고 timeout도 크게 증가했다
+- 원인은 app이 늘어도 PostgreSQL과 host compute는 그대로 shared 자원이었기 때문이다
+
+즉 **애플리케이션 수평 확장만으로는 병목이 해결되지 않았고, shared DB / single-host 구조가 상위 병목으로 드러났다.**
+
+#### 인사이트 3. "튜닝은 하나의 절대 정답이 아니라 trade-off 선택이다"
+
+- pending threshold를 낮추면 timeout은 줄지만 503이 늘었다
+- pending threshold를 높이면 처리량은 일부 회복되지만 timeout이 다시 증가했다
+- 결국 같은 단일 EC2 구조에서는 threshold만 조정해서 모든 지표를 동시에 만족하는 조합을 찾지 못했다
+
+즉 이번 실험은 "숫자 하나를 최적화하는 문제"가 아니라,  
+**처리량, latency, failure mode 사이에서 어떤 특성을 우선할지 결정하는 시스템 설계 문제**였다는 점을 보여준다.
+
+### 15.4 포트폴리오용 결론 문장 예시
+
+아래 문장 구조로 정리하면 좋다.
+
+> DB Read 부하 테스트를 통해, 단일 인스턴스 환경의 병목이 쿼리 자체보다 JDBC connection acquisition saturation에 있음을 확인했다.  
+> Fail-fast를 적용하면 uncontrolled 500/timeout을 controlled 503으로 전환해 latency를 안정화할 수 있었지만, 단일 호스트에서 애플리케이션만 2대로 늘리는 방식은 shared DB와 compute 경쟁을 해소하지 못했다.  
+> 결과적으로 이번 실험은 "애플리케이션 scale-out만으로는 한계가 있으며, 다음 단계는 DB 또는 compute 자원 분리"라는 아키텍처적 결론으로 이어졌다.
+
+### 15.5 포트폴리오 그래프 작성 팁
+
+- 그래프 1: bar chart
+  - 제목: `Stage-by-Stage Successful Throughput`
+- 그래프 2: line chart 또는 bar chart
+  - 제목: `Stage-by-Stage Success p95`
+- 그래프 3: stacked bar chart
+  - 제목: `Failure Mode Shift by Stage`
+
+색상 추천:
+
+- 성공 처리량: 파란색
+- 성공 p95: 초록색
+- controlled reject 503: 주황색
+- timeout: 빨간색
+- 기타 실패(500 추정): 회색
+
+이렇게 구성하면 "성능이 좋아졌다/나빠졌다"를 넘어서,  
+**왜 그런 결과가 나왔는지까지 설명 가능한 포트폴리오 그래프**가 된다.
+
 ## 8. 현재 결론
 
 이번 baseline은 이전 문서보다 분명히 나쁘다. 다만 이 결과는 "fail-fast가 문제를 만들었다"는 의미가 아니라, **현재 코드/데이터/환경 기준에서 overload 적용 전 baseline 자체가 이미 더 나빠져 있는 상태**를 보여준다.
