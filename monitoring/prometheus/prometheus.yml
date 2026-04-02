@@ -18,6 +18,15 @@ scrape_configs:
         labels:
           env: dev
 
+  # Dev perf test — app 2-node round robin
+  - job_name: 'spring-dev-app2'
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ['jc-spring-dev-a:8080', 'jc-spring-dev-b:8080']
+        labels:
+          env: dev
+          topology: app2
+
   # Prod Blue/Green
   - job_name: 'spring-blue'
     metrics_path: /actuator/prometheus

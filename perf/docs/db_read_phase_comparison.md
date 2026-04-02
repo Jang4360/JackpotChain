@@ -240,6 +240,181 @@ k6 클라이언트 timeout은 `10s`였고, Hikari acquisition timeout은 약 `5.
 - Hikari active/pending 경쟁 완화
 - CPU가 단일 인스턴스보다 더 고르게 분산
 
+## 12. Phase 2: App 2대 + Nginx Round Robin 결과
+
+### 12.1 실행 조건
+
+- backend 2대: `jc-spring-dev-a`, `jc-spring-dev-b`
+- nginx round robin: `jc-nginx-rr-dev`
+- 각 backend 설정:
+  - `DB_POOL_MAX_SIZE = 90`
+  - `WALLET_ACTIVITIES_OVERLOAD_ENABLED = true`
+  - `WALLET_ACTIVITIES_OVERLOAD_PENDING_THRESHOLD = 1200`
+  - `WALLET_ACTIVITIES_OVERLOAD_CLOSE_PENDING_THRESHOLD = 200`
+- k6 target: nginx round robin 컨테이너
+
+### 12.2 k6 요약
+
+- 전체 요청 수: `464,684`
+- 성공 요청 수: `315,521`
+- 성공률: `67.90%`
+- 실패율: `32.09%`
+- 성공 처리량: `684.50 req/s`
+- 성공 요청 `p95`: `4.26s`
+- controlled reject `503` 비율: `0.00%`
+- timeout 비율: `20.23%`
+
+### 12.3 비교
+
+| 항목 | baseline | overload 2차 | app2 + rr |
+|---|---:|---:|---:|
+| 성공 처리량 | `648.12 req/s` | `423.77 req/s` | `684.50 req/s` |
+| 성공 요청 p95 | `3.83s` | `1.91s` | `4.26s` |
+| controlled reject 503 | `0%` | `71.19%` | `0%` |
+| timeout 비율 | `1.87%` | `0%` | `20.23%` |
+| 주 실패 형태 | `500 + 일부 timeout` | 대부분 `503` | 대부분 timeout |
+
+### 12.4 핵심 해석
+
+app 2대 + round robin은 성공 처리량 자체는 baseline보다 약간 올렸지만, **tail latency와 timeout은 오히려 악화**되었다.
+
+즉 이번 결과는:
+
+- `503`로 잘라 안정성을 지키는 방향도 아니고
+- timeout을 줄인 것도 아니다
+
+결과적으로 **성공 처리량만 소폭 늘리고, 느린 성공과 timeout을 크게 늘린 상태**에 가깝다.
+
+### 12.5 왜 이런 현상이 나왔는가
+
+가장 유력한 원인은 아래 두 가지다.
+
+#### 1. app 2대인데 DB pool 총량은 오히려 과도해졌다
+
+- baseline 단일 인스턴스: `DB_POOL_MAX_SIZE = 90`
+- app 2대 현재 설정: `90 + 90 = 180`
+- PostgreSQL `max_connections = 150`
+
+즉 app 인스턴스를 2대로 늘리면서, 애플리케이션이 요구할 수 있는 총 JDBC 세션 수는 **180**이 되어 DB 최대 연결 수 **150**보다 커졌다.
+
+이는 다음 문제를 만든다.
+
+- 두 앱이 동시에 풀을 채우려 함
+- DB 세션 경쟁이 심해짐
+- 요청은 nginx에서 고르게 들어오지만, 실제 병목은 shared PostgreSQL에서 발생
+- overload threshold는 `pending >= 1200`이라 너무 늦게 열려 보호가 거의 안 됨
+- 결과적으로 상당수 요청이 오래 기다리다 k6 timeout으로 잡힘
+
+#### 2. 같은 단일 EC2 위에서 app만 2대로 나눴다
+
+현재는 다음이 모두 같은 단일 EC2에 있다.
+
+- Spring app A
+- Spring app B
+- PostgreSQL
+- Redis
+- RabbitMQ
+- Node
+
+즉 app 2대라고 해도 **진짜 컴퓨팅 자원이 2배가 된 것은 아니다.**
+
+오히려:
+
+- JVM 2개 운영 오버헤드
+- 커넥션 풀 2개 경쟁
+- 같은 DB / 같은 CPU / 같은 메모리 공유
+
+가 겹치면서, 처리량 이득은 제한적이고 timeout이 늘어날 수 있다.
+
+### 12.6 왜 Prometheus / Grafana가 새 app 메트릭을 거의 못 봤는가
+
+현재 Prometheus scrape target은 여전히 `jc-spring-dev:8080`만 보고 있다.
+
+파일: `monitoring/prometheus/prometheus.yml`
+
+- `jc-spring-dev:8080`
+- `jc-spring-dev-a:8080` 없음
+- `jc-spring-dev-b:8080` 없음
+
+따라서:
+
+- 새 app A/B의 `/actuator/prometheus`는 scrape되지 않음
+- Hikari / application 메트릭 패널은 비거나 이상하게 보일 수 있음
+- cAdvisor 기반 컨테이너 리소스는 보일 수 있어도, app 내부 메트릭은 누락된다
+
+즉 이번 app2 단계에서는 **k6 결과는 유효하지만, Prometheus 애플리케이션 메트릭은 불완전했을 가능성이 크다.**
+
+### 12.7 100% 성공률이 어려운가
+
+현재 조건이라면 `4500 VU`에서 100% 성공률은 현실적으로 어렵다.
+
+이유:
+
+- 단일 4 vCPU EC2
+- shared PostgreSQL
+- read path가 결국 DB 커넥션에 의존
+- 이미 baseline에서도 단일 인스턴스 한계가 뚜렷했음
+
+즉 지금 단계에서 목표는 `4500 VU에서 100% 성공`이 아니라, 아래 중 무엇을 우선할지 정하는 것이다.
+
+- bounded failure로 서비스 보호
+- 성공 처리량 최대화
+- 성공 요청 latency 안정화
+
+### 12.8 실패율 30%를 줄이려면 무엇을 해야 하는가
+
+우선순위는 아래가 맞다.
+
+#### 1. app 2대일 때 DB pool을 인스턴스당 줄인다
+
+가장 먼저 바꿔야 하는 것:
+
+- `DB_POOL_MAX_SIZE = 45` per instance
+
+이유:
+
+- 총 pool `45 + 45 = 90`
+- baseline에서 단일 인스턴스가 사용하던 상한과 동일
+- DB 세션 oversubscription을 줄임
+- 두 앱이 shared DB를 과도하게 잠식하는 문제를 완화
+
+#### 2. app 2대 기준 overload threshold를 다시 잡는다
+
+현재 `pending-threshold = 1200`은 app 2대 기준으로 너무 늦다.
+
+추천 1차:
+
+- `WALLET_ACTIVITIES_OVERLOAD_PENDING_THRESHOLD = 300 ~ 500`
+- `WALLET_ACTIVITIES_OVERLOAD_CLOSE_PENDING_THRESHOLD = 50 ~ 100`
+
+즉 timeout이 대량으로 생기기 전 단계에서 조금 더 일찍 잘라야 한다.
+
+#### 3. Prometheus scrape target을 app A/B로 추가한다
+
+그래야 Hikari active/pending, acquire, reject rate를 제대로 본다.
+
+#### 4. 진짜 용량 증가가 필요하면 컴퓨팅 자원을 분리한다
+
+지금처럼 단일 EC2 위에서 app 2대만 늘리는 것은 한계가 분명하다.
+
+실제 실패율을 더 낮추려면:
+
+- backend를 별도 EC2로 분리하거나
+- DB를 별도 자원으로 분리하거나
+- 둘 다 분리해야 한다
+
+### 12.9 다음 추천 실험
+
+다음 실험 순서는 아래가 맞다.
+
+1. app 2대 유지
+2. 각 app `DB_POOL_MAX_SIZE = 45`
+3. app 2대 기준 overload 재조정
+   - pending `300 ~ 500`
+   - close pending `50 ~ 100`
+4. Prometheus scrape target에 app A/B 추가
+5. 같은 k6 스크립트로 재측정
+
 ## 8. 현재 결론
 
 이번 baseline은 이전 문서보다 분명히 나쁘다. 다만 이 결과는 "fail-fast가 문제를 만들었다"는 의미가 아니라, **현재 코드/데이터/환경 기준에서 overload 적용 전 baseline 자체가 이미 더 나빠져 있는 상태**를 보여준다.
