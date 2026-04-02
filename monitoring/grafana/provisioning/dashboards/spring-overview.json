@@ -18,18 +18,18 @@
     {
       "id": 2,
       "type": "timeseries",
-      "title": "JVM Heap Used",
-      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 1 },
+      "title": "JVM Heap Memory Used",
+      "gridPos": { "h": 8, "w": 6, "x": 0, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
           "refId": "A",
-          "expr": "jvm_memory_used_bytes{application=\"jackpotchain-backend\", area=\"heap\"}",
+          "expr": "sum(jvm_memory_used_bytes{application=\"jackpotchain-backend\", env=\"dev\", area=\"heap\"})",
           "legendFormat": "heap used"
         },
         {
           "refId": "B",
-          "expr": "jvm_memory_max_bytes{application=\"jackpotchain-backend\", area=\"heap\"}",
+          "expr": "sum(jvm_memory_max_bytes{application=\"jackpotchain-backend\", env=\"dev\", area=\"heap\"})",
           "legendFormat": "heap max"
         }
       ],
@@ -42,19 +42,19 @@
     {
       "id": 3,
       "type": "timeseries",
-      "title": "JVM Threads",
-      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 1 },
+      "title": "JVM Thread States",
+      "gridPos": { "h": 8, "w": 6, "x": 6, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
           "refId": "A",
-          "expr": "jvm_threads_live_threads{application=\"jackpotchain-backend\"}",
-          "legendFormat": "live"
+          "expr": "sum(jvm_threads_states_threads{application=\"jackpotchain-backend\", env=\"dev\", state=\"blocked\"})",
+          "legendFormat": "blocked"
         },
         {
           "refId": "B",
-          "expr": "jvm_threads_daemon_threads{application=\"jackpotchain-backend\"}",
-          "legendFormat": "daemon"
+          "expr": "sum(jvm_threads_states_threads{application=\"jackpotchain-backend\", env=\"dev\", state=\"waiting\"})",
+          "legendFormat": "waiting"
         }
       ],
       "fieldConfig": {
@@ -64,13 +64,30 @@
     {
       "id": 4,
       "type": "timeseries",
-      "title": "GC Pause Duration",
-      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 1 },
+      "title": "CPU Usage",
+      "gridPos": { "h": 8, "w": 6, "x": 12, "y": 1 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
           "refId": "A",
-          "expr": "rate(jvm_gc_pause_seconds_sum{application=\"jackpotchain-backend\"}[2m])",
+          "expr": "max(system_cpu_usage{application=\"jackpotchain-backend\", env=\"dev\"}) * 100",
+          "legendFormat": "cpu"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "percent" }
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "GC Pause Duration",
+      "gridPos": { "h": 8, "w": 6, "x": 18, "y": 1 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(jvm_gc_pause_seconds_sum{application=\"jackpotchain-backend\", env=\"dev\"}[2m])",
           "legendFormat": "{{action}} {{cause}}"
         }
       ],
@@ -88,14 +105,14 @@
     {
       "id": 11,
       "type": "timeseries",
-      "title": "HTTP Request Rate",
+      "title": "HTTP Request Throughput",
       "gridPos": { "h": 8, "w": 8, "x": 0, "y": 10 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(http_server_requests_seconds_count{application=\"jackpotchain-backend\"}[2m])) by (uri, method, status)",
-          "legendFormat": "{{method}} {{uri}} {{status}}"
+          "expr": "sum(rate(http_server_requests_seconds_count{application=\"jackpotchain-backend\", env=\"dev\", uri!~\"/actuator.*\"}[2m])) by (method, uri)",
+          "legendFormat": "{{method}} {{uri}}"
         }
       ],
       "fieldConfig": {
@@ -111,7 +128,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum(rate(http_server_requests_seconds_bucket{application=\"jackpotchain-backend\"}[2m])) by (le, uri))",
+          "expr": "histogram_quantile(0.95, sum(rate(http_server_requests_seconds_bucket{application=\"jackpotchain-backend\", env=\"dev\"}[2m])) by (le, uri))",
           "legendFormat": "p95 {{uri}}"
         }
       ],
@@ -128,7 +145,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(http_server_requests_seconds_count{application=\"jackpotchain-backend\", status=~\"5..\"}[2m]))",
+          "expr": "sum(rate(http_server_requests_seconds_count{application=\"jackpotchain-backend\", env=\"dev\", status=~\"5..\"}[2m]))",
           "legendFormat": "5xx rate"
         }
       ],
@@ -146,24 +163,19 @@
     {
       "id": 21,
       "type": "timeseries",
-      "title": "HikariCP Connections",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 19 },
+      "title": "HikariCP Active vs Max",
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 19 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
           "refId": "A",
-          "expr": "hikaricp_connections_active{application=\"jackpotchain-backend\"}",
+          "expr": "sum(hikaricp_connections_active{application=\"jackpotchain-backend\", env=\"dev\"})",
           "legendFormat": "active"
         },
         {
           "refId": "B",
-          "expr": "hikaricp_connections_pending{application=\"jackpotchain-backend\"}",
-          "legendFormat": "pending"
-        },
-        {
-          "refId": "C",
-          "expr": "hikaricp_connections_idle{application=\"jackpotchain-backend\"}",
-          "legendFormat": "idle"
+          "expr": "sum(hikaricp_connections_max{application=\"jackpotchain-backend\", env=\"dev\"})",
+          "legendFormat": "max"
         }
       ],
       "fieldConfig": {
@@ -173,13 +185,30 @@
     {
       "id": 22,
       "type": "timeseries",
-      "title": "HikariCP Acquire Duration p95",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 19 },
+      "title": "HikariCP Pending Connections",
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 19 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, rate(hikaricp_connections_acquire_seconds_bucket{application=\"jackpotchain-backend\"}[2m]))",
+          "expr": "sum(hikaricp_connections_pending{application=\"jackpotchain-backend\", env=\"dev\"})",
+          "legendFormat": "pending"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "short" }
+      }
+    },
+    {
+      "id": 23,
+      "type": "timeseries",
+      "title": "HikariCP Acquire Duration p95",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 19 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum(rate(hikaricp_connections_acquire_seconds_bucket{application=\"jackpotchain-backend\", env=\"dev\"}[2m])) by (le))",
           "legendFormat": "p95 acquire"
         }
       ],
@@ -203,7 +232,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum(rate(jackpotchain_rpc_duration_seconds_bucket[2m])) by (le, method))",
+          "expr": "histogram_quantile(0.95, sum(rate(jackpotchain_rpc_duration_seconds_bucket{env=\"dev\"}[2m])) by (le, method))",
           "legendFormat": "p95 {{method}}"
         }
       ],
@@ -238,12 +267,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(jackpotchain_rpc_duration_seconds_count{outcome=\"success\"}[2m])) by (method)",
+          "expr": "sum(rate(jackpotchain_rpc_duration_seconds_count{env=\"dev\", outcome=\"success\"}[2m])) by (method)",
           "legendFormat": "ok {{method}}"
         },
         {
           "refId": "B",
-          "expr": "sum(rate(jackpotchain_rpc_duration_seconds_count{outcome!=\"success\"}[2m])) by (method, outcome)",
+          "expr": "sum(rate(jackpotchain_rpc_duration_seconds_count{env=\"dev\", outcome!=\"success\"}[2m])) by (method, outcome)",
           "legendFormat": "err {{method}} {{outcome}}"
         }
       ],
@@ -267,12 +296,12 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "rate(http_server_requests_seconds_count{application=\"jackpotchain-backend\", uri=\"/api/v1/lotto/commit\", method=\"POST\", status=\"200\"}[5m])",
+          "expr": "rate(http_server_requests_seconds_count{application=\"jackpotchain-backend\", env=\"dev\", uri=\"/api/v1/lotto/commit\", method=\"POST\", status=\"200\"}[5m])",
           "legendFormat": "commit/s"
         },
         {
           "refId": "B",
-          "expr": "rate(http_server_requests_seconds_count{application=\"jackpotchain-backend\", uri=\"/api/v1/lotto/claim\", method=\"POST\", status=\"200\"}[5m])",
+          "expr": "rate(http_server_requests_seconds_count{application=\"jackpotchain-backend\", env=\"dev\", uri=\"/api/v1/lotto/claim\", method=\"POST\", status=\"200\"}[5m])",
           "legendFormat": "claim/s"
         }
       ],
@@ -289,7 +318,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "rate(http_server_requests_seconds_count{application=\"jackpotchain-backend\", uri=\"/api/v1/exchange/jack-to-pot\", method=\"POST\", status=\"200\"}[5m])",
+          "expr": "rate(http_server_requests_seconds_count{application=\"jackpotchain-backend\", env=\"dev\", uri=\"/api/v1/exchange/jack-to-pot\", method=\"POST\", status=\"200\"}[5m])",
           "legendFormat": "exchange/s"
         }
       ],
