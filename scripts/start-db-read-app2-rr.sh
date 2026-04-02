@@ -161,7 +161,7 @@ docker run -d \
 
 echo "[STEP] validate nginx config"
 docker exec "${NGINX_NAME}" nginx -t
-wait_http_ok "${NGINX_NAME}" "http://127.0.0.1:${NGINX_PORT}/"
+wait_http_ok "${NGINX_NAME}" "http://127.0.0.1:${NGINX_PORT}/healthz"
 
 cat <<EOF
 [DONE] backend 2-node round robin test stack is ready

@@ -108,7 +108,7 @@ bash scripts/start-db-read-app2-rr.sh
 ```bash
 curl -sf http://127.0.0.1:8091/actuator/health
 curl -sf http://127.0.0.1:8092/actuator/health
-curl -i http://127.0.0.1:8093/
+curl -i http://127.0.0.1:8093/healthz
 docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}' | grep -E 'jc-spring-dev-a|jc-spring-dev-b|jc-nginx-rr-dev'
 ```
 
