@@ -29,7 +29,7 @@
 import http from 'k6/http';
 import { check, sleep } from 'k6';
 import { SharedArray } from 'k6/data';
-import { Trend, Rate } from 'k6/metrics';
+import { Trend, Rate, Counter } from 'k6/metrics';
 
 const wallets = new SharedArray('wallets', function () {
     return JSON.parse(open('../fixtures/test-wallets.json'));
@@ -42,8 +42,11 @@ const COOL_DOWN_DURATION = __ENV.COOL_DOWN_DURATION || '20s';
 
 const dbReadTtfb = new Trend('db_read_ttfb', true);
 const dbReadDuration = new Trend('db_read_duration', true);
-const dbReadErrRate = new Rate('db_read_error_rate');
-const dbRead5xxRate = new Rate('db_read_5xx_rate');
+const dbReadSuccessDuration = new Trend('db_read_success_duration', true);
+const dbReadErrorRate = new Rate('db_read_error_rate');
+const dbReadControlledRejectRate = new Rate('db_read_controlled_reject_rate');
+const dbReadTimeoutRate = new Rate('db_read_timeout_rate');
+const dbReadSuccessCount = new Counter('db_read_success_count');
 
 export const options = {
     scenarios: {
@@ -65,10 +68,8 @@ export const options = {
         },
     },
     thresholds: {
-        http_req_failed: ['rate<0.05'],
-        http_req_duration: ['p(95)<3000'],
-        db_read_error_rate: ['rate<0.05'],
-        db_read_5xx_rate: ['rate<0.02'],
+        db_read_success_duration: ['p(95)<3000'],
+        db_read_timeout_rate: ['rate<0.05'],
     },
 };
 
@@ -84,11 +85,21 @@ export default function () {
     );
 
     const ok = check(res, { 'status 200': (r) => r.status === 200 });
+    const isControlledReject = res.status === 503;
+    const responseError = String(res.error || '').toLowerCase();
+    const isTimeout = res.status === 0
+        || responseError.includes('timeout')
+        || responseError.includes('deadline');
 
     dbReadTtfb.add(res.timings.waiting);
     dbReadDuration.add(res.timings.duration);
-    dbReadErrRate.add(res.status !== 200);
-    dbRead5xxRate.add(res.status >= 500);
+    dbReadErrorRate.add(res.status !== 200);
+    dbReadControlledRejectRate.add(isControlledReject);
+    dbReadTimeoutRate.add(isTimeout);
+    if (ok) {
+        dbReadSuccessDuration.add(res.timings.duration);
+        dbReadSuccessCount.add(1);
+    }
 
     sleep(1);
 }

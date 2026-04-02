@@ -141,8 +141,10 @@
 
 관측 포인트:
 
-- `db_read_error_rate`
-- `http_req_duration p95`
+- `db_read_success_count`의 rate
+- `db_read_success_duration p95`
+- `db_read_controlled_reject_rate`
+- `db_read_timeout_rate`
 - `DB Read Response Rate by Status`
 - `HikariCP Pending Connections`
 - `HikariCP Acquire Duration p95`
@@ -151,8 +153,9 @@
 
 - timeout 비율 감소
 - 성공 응답 기준 p95 안정화
+- 200 성공 처리량 유지 또는 증가
+- controlled reject 비율이 과도하게 높지 않을 것
 - pending 폭발 감소
-- 전체 throughput 붕괴 완화
 
 ### 4.8 기대 가능한 결과
 
@@ -197,6 +200,8 @@
 - **용량 기준선 측정용 k6 테스트는 재시도 없이 수행**하는 것이 좋다
 - 재시도를 켠 테스트는 "사용자 체감 정책 검증"용 보조 시나리오로 분리한다
 - 이유: 재시도를 기본 부하에 섞으면 순수 서버 처리량과 retry amplification이 함께 측정된다
+- 현재처럼 `BASE_URL=http://jc-spring-dev:8080`으로 **백엔드를 직접 호출하는 k6 테스트는 FE 재시도 로직의 영향을 받지 않는다**
+- 따라서 FE 재시도 코드를 주석 처리할 필요는 없고, 실험 경로를 분리하는 방식이 맞다
 
 ## 6. 3단계: 과부하 제어 + 재시도 정책 후 재테스트
 
@@ -208,6 +213,7 @@
 
 - timeout이 줄었는가
 - 성공 요청 p95가 개선되었는가
+- 성공 200 처리량이 유지되거나 증가했는가
 - 4000 VU에서 cliff가 늦춰졌는가
 - 4500 VU에서도 일부 구간을 더 버티는가
 - `429/503`이 timeout을 대체하고 있는가
@@ -408,6 +414,31 @@ DB 레플리카는 메인 DB의 데이터를 복제한 읽기 전용 DB를 두�
 | 횟수 | 최대 2회 |
 | 우선 처리 | 없음 |
 | 비대상 | 인증 실패, 파라미터 오류, 일반 4xx, 쓰기 API |
+
+### 12.3 성능 테스트 비교 기준 요약
+
+기존의 `http_req_failed`, `5xx rate`만으로 fail-fast 실험을 비교하면 의도된 503까지 모두 "나쁜 실패"로 뭉쳐 보이므로 해석이 왜곡될 수 있다.
+
+따라서 과부하 제어 이후 비교 기준은 아래 4개를 기본으로 본다.
+
+| 항목 | 의미 |
+|---|---|
+| 성공 200 throughput | 실제로 처리해 낸 정상 요청량 |
+| 성공 요청 p95 | 살아남은 정상 요청의 체감 응답시간 |
+| controlled reject 503 비율 | 통제된 fail-fast 비율 |
+| timeout 비율 | 통제 실패로 인한 늦은 실패 비율 |
+
+비교 원칙:
+
+1. 성공 200 throughput은 유지 또는 증가
+2. 성공 요청 p95는 유지 또는 개선
+3. timeout 비율은 감소
+4. controlled reject 503 비율은 필요하지만 과도하지 않아야 함
+
+주의:
+
+- 이 4개 기준으로 정확히 비교하려면 **기존 baseline도 같은 메트릭으로 다시 측정하는 것이 가장 안전하다**
+- 기존 JSON 로그가 남아 있다면 일부 복원 분석은 가능하지만, 재현성 관점에서는 동일 스크립트로 재실행이 더 적절하다
 
 ## 13. 부가 개선 후보
 

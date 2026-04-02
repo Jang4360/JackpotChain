@@ -16,8 +16,11 @@ import org.springframework.stereotype.Component;
 public class WalletActivitiesOverloadProperties {
 
     private boolean enabled = true;
-    private double activeThresholdRatio = 0.95d;
-    private int pendingThreshold = 1;
+    private double activeThresholdRatio = 1.0d;
+    private int pendingThreshold = 100;
+    private double closeActiveThresholdRatio = 0.85d;
+    private int closePendingThreshold = 20;
+    private long minOpenMillis = 1_000L;
     private long retryAfterSeconds = 1L;
 
     @PostConstruct
@@ -27,6 +30,15 @@ public class WalletActivitiesOverloadProperties {
         }
         if (pendingThreshold < 1) {
             throw new IllegalStateException("wallet.activities.overload.pending-threshold must be at least 1");
+        }
+        if (closeActiveThresholdRatio <= 0 || closeActiveThresholdRatio > 1) {
+            throw new IllegalStateException("wallet.activities.overload.close-active-threshold-ratio must be between 0 and 1");
+        }
+        if (closePendingThreshold < 0) {
+            throw new IllegalStateException("wallet.activities.overload.close-pending-threshold must be zero or greater");
+        }
+        if (minOpenMillis < 1) {
+            throw new IllegalStateException("wallet.activities.overload.min-open-millis must be at least 1");
         }
         if (retryAfterSeconds < 1) {
             throw new IllegalStateException("wallet.activities.overload.retry-after-seconds must be at least 1");
