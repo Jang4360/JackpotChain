@@ -1021,3 +1021,150 @@ fail-fast가 들어가면 실패 응답이 빨라진다.
 - 단일 인스턴스의 처리 한계가 이미 드러났다
 
 즉 다음 개선은 "더 늦게 자를까"보다, **백엔드 인스턴스를 2대로 나눠 실제 처리량을 늘리는 것**이 더 효과적일 가능성이 크다.
+---
+
+## 13. 2026-04-03 추가 실험 결과
+
+### 13.1 이번에 반영한 코드 변경
+
+기존 `/v1/wallet/{address}/activities` 경로에 아래 변경을 반영했다.
+
+- `Page<WalletActivity>` -> `Slice<WalletActivityView>`
+- entity 직접 매핑 -> repository projection 기반 조회
+- `transaction.txId`를 서비스 계층에서 LAZY 접근하지 않고 query 시점에 join
+- `findByAddress()` 기반 존재 확인 -> `existsByAddress()` 기반 확인
+
+의도는 다음과 같았다.
+
+- cursor pagination에 맞지 않는 count-aware 경로 제거
+- entity 로딩과 DTO 변환 비용 축소
+- LAZY 연관 접근으로 인한 추가 조회 가능성 제거
+- 요청당 DB read 경로를 더 짧게 만들기
+
+### 13.2 Optimized Baseline (Redis OFF)
+
+실행 조건:
+
+- `SPRING_CACHE_TYPE=none`
+- `DB_POOL_MAX_SIZE=60`
+- `OVERLOAD_PENDING_THRESHOLD=400`
+- `OVERLOAD_CLOSE_PENDING_THRESHOLD=80`
+
+k6 결과:
+
+- 전체 요청 수: `636,647`
+- 성공 요청 수: `605,912`
+- 성공률: `95.17%`
+- 실패율: `4.82%`
+- 성공 처리량: `1314.38 req/s`
+- 성공 요청 p95: `2.17s`
+- timeout 비율: `2.84%`
+- controlled reject(503) 비율: `0.40%`
+
+Grafana 관찰:
+
+- `DB CPU`: 대체로 `5 ~ 15%`
+- `Hikari Pending`: 짧은 spike 이후 빠르게 안정화
+- `Hikari Acquire p95`: 초반 상승 후 빠르게 하락
+- `Wallet Activities 200 rate`: 약 `1500 req/s` 부근까지 상승
+
+해석:
+
+- 이번 코드 최적화는 실제 효과가 있었다.
+- 이전 대비 성공 처리량이 크게 증가했고 timeout 비율도 낮아졌다.
+- 이 시점부터는 DB CPU 자체가 주병목이라고 보기 어렵다.
+
+### 13.3 Redis Cache (naive `@Cacheable`, TTL 3s)
+
+실행 조건:
+
+- `SPRING_CACHE_TYPE=redis`
+- `WALLET_ACTIVITIES_CACHE_TTL_SECONDS=3`
+- 나머지 부하 조건은 baseline과 동일
+
+k6 결과:
+
+- 전체 요청 수: `625,802`
+- 성공 요청 수: `582,075`
+- 성공률: `93.01%`
+- 실패율: `6.98%`
+- 성공 처리량: `1262.98 req/s`
+- 성공 요청 p95: `2.59s`
+- timeout 비율: `3.84%`
+- controlled reject(503) 비율: `1.01%`
+
+해석:
+
+- Redis를 붙였지만 baseline보다 오히려 약간 나빠졌다.
+- 이미 DB read 경로가 가벼워진 상태라 Redis hop / serialization 비용이 더 크게 작용했을 가능성이 높다.
+- TTL 3초는 짧아서 동일 key에 대한 동시 miss가 몰릴 때 stampede를 만들 가능성이 있다.
+
+### 13.4 Redis Cache + Stampede Protection
+
+실행 조건:
+
+- `SPRING_CACHE_TYPE=redis`
+- `WALLET_ACTIVITIES_CACHE_ENABLED=true`
+- `WALLET_ACTIVITIES_CACHE_TTL_SECONDS=15`
+- `WALLET_ACTIVITIES_CACHE_LOCK_TTL_MILLIS=5000`
+- `WALLET_ACTIVITIES_CACHE_WAIT_TIMEOUT_MILLIS=700`
+- `WALLET_ACTIVITIES_CACHE_POLL_INTERVAL_MILLIS=25`
+
+k6 결과:
+
+- 전체 요청 수: `540,540`
+- 성공 요청 수: `436,081`
+- 성공률: `80.67%`
+- 실패율: `19.32%`
+- 성공 처리량: `946.20 req/s`
+- 성공 요청 p95: `2.67s`
+- timeout 비율: `12.45%`
+- controlled reject(503) 비율: `0.75%`
+
+Grafana 관찰:
+
+- `DB CPU`: 대체로 `1 ~ 7%`
+- `Hikari Pending`: 여전히 `1000+` spike 발생
+- `Hikari Acquire p95`: `7 ~ 8s` 구간까지 상승
+- `Wallet Activities 200 rate`: baseline보다 낮음
+
+해석:
+
+- DB 부하는 더 낮아졌지만 전체 성공률은 더 떨어졌다.
+- lock 대기 / cache wait / poll 비용이 요청 체류 시간을 늘리면서 timeout이 증가한 것으로 해석된다.
+- 이 API에서는 Redis cache가 주해법이 아니라고 보는 것이 맞다.
+
+### 13.5 2026-04-03 결과 비교표
+
+| 구분 | Optimized Baseline | Redis naive | Redis + stampede protection |
+|---|---:|---:|---:|
+| 성공률 | `95.17%` | `93.01%` | `80.67%` |
+| 성공 처리량 | `1314.38 req/s` | `1262.98 req/s` | `946.20 req/s` |
+| 성공 요청 p95 | `2.17s` | `2.59s` | `2.67s` |
+| timeout 비율 | `2.84%` | `3.84%` | `12.45%` |
+| controlled reject(503) | `0.40%` | `1.01%` | `0.75%` |
+| DB CPU | `5 ~ 15%` | `5 ~ 11%` 수준 | `1 ~ 7%` 수준 |
+
+### 13.6 최종 해석
+
+이번 추가 실험으로 확인된 내용은 다음과 같다.
+
+1. `Page -> Slice`, projection 전환, LAZY 접근 제거는 실제로 유의미한 성능 개선을 만들었다.
+2. 이 시점의 `/wallet activities` 병목은 더 이상 "DB CPU 부족"이라고 보기 어렵다.
+3. Redis cache는 naive 방식도, stampede protection을 넣은 방식도 baseline보다 나빴다.
+4. 즉 이 API의 현재 최적 해법은 "Redis 추가"가 아니라 "최적화된 DB read 경로 유지"다.
+
+### 13.7 현재 권장 상태
+
+현재 기준으로는 아래 조합을 유지하는 것이 가장 낫다.
+
+- `Slice + projection + existsByAddress()`
+- `SPRING_CACHE_TYPE=none`
+- `DB_POOL_MAX_SIZE=60`
+- `OVERLOAD_PENDING_THRESHOLD=400`
+- `OVERLOAD_CLOSE_PENDING_THRESHOLD=80`
+
+즉, 2026-04-03 시점 결론은 다음과 같다.
+
+> `/v1/wallet/{address}/activities`는 Redis cache를 붙여 해결할 타입이 아니라, 최적화된 query 경로를 유지한 상태에서 운영해야 한다.
+> Redis는 이 API에서 성능 향상보다 추가 지연과 timeout 증가를 만들었다.
