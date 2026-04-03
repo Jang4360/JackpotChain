@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.jsontype.impl.LaissezFaireSubTypeValidator;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cache.annotation.EnableCaching;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -21,6 +22,9 @@ import java.util.Map;
 @EnableCaching
 @Configuration
 public class CacheConfig {
+
+    @Value("${wallet.activities.cache.ttl-seconds:3}")
+    private long walletActivitiesCacheTtlSeconds;
 
     @Bean
     public RedisCacheManager cacheManager(RedisConnectionFactory connectionFactory) {
@@ -51,6 +55,7 @@ public class CacheConfig {
                 // 지갑 잔액: BlockSyncListener 새 블록 이벤트에서 allEntries evict,
                 // RabbitMQ 장애 시 최대 60초 stale 후 TTL 만료로 자동 갱신
                 "wallet-balance", base.entryTtl(Duration.ofSeconds(60)),
+                "wallet-activities", base.entryTtl(Duration.ofSeconds(walletActivitiesCacheTtlSeconds)),
                 // 1000VU 튜닝 추가 캐시
                 "exchangeInfo",   base.entryTtl(Duration.ofHours(1)),
                 "mempool",        base.entryTtl(Duration.ofSeconds(3))

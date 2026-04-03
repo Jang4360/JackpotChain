@@ -100,6 +100,8 @@ logging:
 
 wallet:
   activities:
+    cache:
+      ttl-seconds: ${WALLET_ACTIVITIES_CACHE_TTL_SECONDS:3}
     overload:
       enabled: ${WALLET_ACTIVITIES_OVERLOAD_ENABLED:true}
       active-threshold-ratio: ${WALLET_ACTIVITIES_OVERLOAD_ACTIVE_THRESHOLD_RATIO:1.0}

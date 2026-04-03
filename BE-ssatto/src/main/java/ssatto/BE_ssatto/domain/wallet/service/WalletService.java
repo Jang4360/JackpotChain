@@ -2,7 +2,7 @@ package ssatto.BE_ssatto.domain.wallet.service;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.domain.Page;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Slice;
 import org.springframework.stereotype.Service;
@@ -162,6 +162,10 @@ public class WalletService {
      * @param type 활동 타입
      * @return 활동 커서 페이지 응답
      */
+    @Cacheable(
+        value = "wallet-activities",
+        key = "#authenticatedWalletAddress + ':' + #address + ':' + (#cursor == null ? 'first' : #cursor) + ':' + #size + ':' + (T(org.springframework.util.StringUtils).hasText(#type) ? #type.trim().toUpperCase() : 'ALL')"
+    )
     @Transactional(readOnly = true)
     public WalletActivityCursorResponse getActivities(
         String authenticatedWalletAddress,

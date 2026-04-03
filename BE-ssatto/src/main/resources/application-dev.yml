@@ -3,7 +3,7 @@ spring:
     virtual:
       enabled: true
   cache:
-    type: none
+    type: ${SPRING_CACHE_TYPE:none}
   datasource:
     url: ${DB_URL}
     username: ${DB_USERNAME}
