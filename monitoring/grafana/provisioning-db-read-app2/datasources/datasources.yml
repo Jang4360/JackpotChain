@@ -1,0 +1,10 @@
+apiVersion: 1
+
+datasources:
+  - name: Prometheus DB Read App2
+    uid: prometheus-db-read-app2
+    type: prometheus
+    access: proxy
+    url: http://prometheus-db-read-app2:9090
+    isDefault: true
+    editable: false
