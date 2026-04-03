@@ -9,3 +9,10 @@ scrape_configs:
         labels:
           env: dev
           topology: app2
+
+  - job_name: 'cadvisor'
+    scrape_interval: 30s
+    static_configs:
+      - targets: ['jc-cadvisor:8080']
+        labels:
+          env: prod
