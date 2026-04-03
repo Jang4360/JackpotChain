@@ -26,10 +26,12 @@ import ssatto.BE_ssatto.domain.wallet.repository.WalletRepository;
 import java.time.LocalDateTime;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.verify;
 
@@ -52,6 +54,9 @@ class WalletServiceTest {
 
     @Mock
     private WalletActivitiesReadGuard walletActivitiesReadGuard;
+
+    @Mock
+    private WalletActivitiesCacheService walletActivitiesCacheService;
 
     @InjectMocks
     private WalletService walletService;
@@ -174,6 +179,11 @@ class WalletServiceTest {
 
         given(walletAuthCrypto.isValidAddress(ADDRESS)).willReturn(true);
         given(walletRepository.existsByAddress(ADDRESS)).willReturn(true);
+        given(walletActivitiesCacheService.getOrLoad(any(), any(), any(), anyInt(), any(), any()))
+            .willAnswer(invocation -> {
+                Supplier<?> loader = invocation.getArgument(5);
+                return loader.get();
+            });
         given(walletActivityRepository.findSliceByWalletAddressAndTypeOrderByCreatedAtDesc(
             ADDRESS,
             WalletActivityType.LOTTO_COMMIT,

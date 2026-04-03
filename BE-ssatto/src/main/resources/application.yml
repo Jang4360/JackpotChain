@@ -101,7 +101,11 @@ logging:
 wallet:
   activities:
     cache:
+      enabled: ${WALLET_ACTIVITIES_CACHE_ENABLED:false}
       ttl-seconds: ${WALLET_ACTIVITIES_CACHE_TTL_SECONDS:3}
+      lock-ttl-millis: ${WALLET_ACTIVITIES_CACHE_LOCK_TTL_MILLIS:3000}
+      wait-timeout-millis: ${WALLET_ACTIVITIES_CACHE_WAIT_TIMEOUT_MILLIS:500}
+      poll-interval-millis: ${WALLET_ACTIVITIES_CACHE_POLL_INTERVAL_MILLIS:25}
     overload:
       enabled: ${WALLET_ACTIVITIES_OVERLOAD_ENABLED:true}
       active-threshold-ratio: ${WALLET_ACTIVITIES_OVERLOAD_ACTIVE_THRESHOLD_RATIO:1.0}

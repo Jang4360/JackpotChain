@@ -2,7 +2,6 @@ package ssatto.BE_ssatto.domain.wallet.service;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.cache.annotation.Cacheable;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Slice;
 import org.springframework.stereotype.Service;
@@ -53,6 +52,7 @@ public class WalletService {
     private final WalletRepository walletRepository;
     private final WalletActivityRepository walletActivityRepository;
     private final WalletActivitiesReadGuard walletActivitiesReadGuard;
+    private final WalletActivitiesCacheService walletActivitiesCacheService;
     private final JackpotChainRpcClient jackpotChainRpcClient;
     private final WalletAuthCrypto walletAuthCrypto;
 
@@ -162,10 +162,6 @@ public class WalletService {
      * @param type 활동 타입
      * @return 활동 커서 페이지 응답
      */
-    @Cacheable(
-        value = "wallet-activities",
-        key = "#authenticatedWalletAddress + ':' + #address + ':' + (#cursor == null ? 'first' : #cursor) + ':' + #size + ':' + (T(org.springframework.util.StringUtils).hasText(#type) ? #type.trim().toUpperCase() : 'ALL')"
-    )
     @Transactional(readOnly = true)
     public WalletActivityCursorResponse getActivities(
         String authenticatedWalletAddress,
@@ -177,22 +173,15 @@ public class WalletService {
         validateAddress(address);
         validateWalletSubject(authenticatedWalletAddress, address);
         validatePageSize(size);
-        walletActivitiesReadGuard.assertRequestAllowed();
-        if (!walletRepository.existsByAddress(address)) {
-            throw new WalletNotFoundException();
-        }
 
-        WalletActivityType activityType = parseActivityType(type);
-        PageRequest pageRequest = PageRequest.of(0, size);
-        Slice<WalletActivityView> slice = loadActivities(address, cursor, pageRequest, activityType);
-        List<WalletActivityItemResponse> activities = slice.getContent().stream()
-            .map(this::toActivityItem)
-            .toList();
-        Long nextCursor = slice.hasNext() && !activities.isEmpty()
-            ? activities.getLast().activityId()
-            : null;
-
-        return new WalletActivityCursorResponse(slice.hasNext(), nextCursor, activities);
+        return walletActivitiesCacheService.getOrLoad(
+            authenticatedWalletAddress,
+            address,
+            cursor,
+            size,
+            type,
+            () -> loadActivitiesResponse(address, cursor, size, type)
+        );
     }
 
     /**
@@ -287,6 +276,25 @@ public class WalletService {
             activity.getPotAmount(),
             activity.getCreatedAt()
         );
+    }
+
+    private WalletActivityCursorResponse loadActivitiesResponse(String address, Long cursor, int size, String type) {
+        walletActivitiesReadGuard.assertRequestAllowed();
+        if (!walletRepository.existsByAddress(address)) {
+            throw new WalletNotFoundException();
+        }
+
+        WalletActivityType activityType = parseActivityType(type);
+        PageRequest pageRequest = PageRequest.of(0, size);
+        Slice<WalletActivityView> slice = loadActivities(address, cursor, pageRequest, activityType);
+        List<WalletActivityItemResponse> activities = slice.getContent().stream()
+            .map(this::toActivityItem)
+            .toList();
+        Long nextCursor = slice.hasNext() && !activities.isEmpty()
+            ? activities.getLast().activityId()
+            : null;
+
+        return new WalletActivityCursorResponse(slice.hasNext(), nextCursor, activities);
     }
 
     private WalletUtxoItemResponse toUtxoItem(JackpotChainUnspentOutput output) {
