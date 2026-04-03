@@ -26,6 +26,7 @@ import ssatto.BE_ssatto.domain.wallet.entity.Wallet;
 import ssatto.BE_ssatto.domain.wallet.entity.WalletActivity;
 import ssatto.BE_ssatto.domain.wallet.entity.WalletActivityType;
 import ssatto.BE_ssatto.domain.wallet.repository.WalletActivityRepository;
+import ssatto.BE_ssatto.domain.wallet.repository.WalletActivityView;
 import ssatto.BE_ssatto.domain.wallet.repository.WalletRepository;
 
 import java.lang.reflect.Field;
@@ -130,12 +131,13 @@ class PersistenceMappingTest {
         entityManager.flush();
         entityManager.clear();
 
-        List<WalletActivity> activities = walletActivityRepository
-            .findByWalletAddressOrderByCreatedAtDesc(wallet.getAddress(), PageRequest.of(0, 10))
+        List<WalletActivityView> activities = walletActivityRepository
+            .findSliceByWalletAddressOrderByCreatedAtDesc(wallet.getAddress(), PageRequest.of(0, 10))
             .getContent();
 
         assertThat(activities).hasSize(2);
         assertThat(activities.get(0).getType()).isEqualTo(WalletActivityType.MINING);
+        assertThat(activities.get(0).getTxId()).isEqualTo("tx-activity-1");
         assertThat(activities.get(1).getType()).isEqualTo(WalletActivityType.EXCHANGE);
 
         assertLazyManyToOne(WalletActivity.class, "wallet");

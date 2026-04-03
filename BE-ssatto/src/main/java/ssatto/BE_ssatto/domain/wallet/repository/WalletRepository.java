@@ -17,4 +17,6 @@ public interface WalletRepository extends JpaRepository<Wallet, Long> {
      * @return 지갑 메타데이터
      */
     Optional<Wallet> findByAddress(String address);
+
+    boolean existsByAddress(String address);
 }

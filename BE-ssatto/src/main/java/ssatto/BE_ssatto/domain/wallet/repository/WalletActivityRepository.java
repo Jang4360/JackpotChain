@@ -1,8 +1,10 @@
 package ssatto.BE_ssatto.domain.wallet.repository;
 
-import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Slice;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 import ssatto.BE_ssatto.domain.wallet.entity.WalletActivity;
 import ssatto.BE_ssatto.domain.wallet.entity.WalletActivityType;
 
@@ -18,7 +20,24 @@ public interface WalletActivityRepository extends JpaRepository<WalletActivity, 
      * @param pageable 페이지 정보
      * @return 최신순 지갑 활동 페이지
      */
-    Page<WalletActivity> findByWalletAddressOrderByCreatedAtDesc(String walletAddress, Pageable pageable);
+    @Query("""
+        select
+            wa.id as activityId,
+            wa.type as type,
+            wa.description as description,
+            tx.txId as txId,
+            wa.jackAmount as jackAmount,
+            wa.potAmount as potAmount,
+            wa.createdAt as createdAt
+        from WalletActivity wa
+        left join wa.transaction tx
+        where wa.wallet.address = :walletAddress
+        order by wa.createdAt desc
+        """)
+    Slice<WalletActivityView> findSliceByWalletAddressOrderByCreatedAtDesc(
+        @Param("walletAddress") String walletAddress,
+        Pageable pageable
+    );
 
     /**
      * 지갑 주소와 활동 타입 기준으로 활동 이력을 최신순 조회한다.
@@ -28,9 +47,24 @@ public interface WalletActivityRepository extends JpaRepository<WalletActivity, 
      * @param pageable 페이지 정보
      * @return 최신순 지갑 활동 페이지
      */
-    Page<WalletActivity> findByWalletAddressAndTypeOrderByCreatedAtDesc(
-        String walletAddress,
-        WalletActivityType type,
+    @Query("""
+        select
+            wa.id as activityId,
+            wa.type as type,
+            wa.description as description,
+            tx.txId as txId,
+            wa.jackAmount as jackAmount,
+            wa.potAmount as potAmount,
+            wa.createdAt as createdAt
+        from WalletActivity wa
+        left join wa.transaction tx
+        where wa.wallet.address = :walletAddress
+          and wa.type = :type
+        order by wa.createdAt desc
+        """)
+    Slice<WalletActivityView> findSliceByWalletAddressAndTypeOrderByCreatedAtDesc(
+        @Param("walletAddress") String walletAddress,
+        @Param("type") WalletActivityType type,
         Pageable pageable
     );
 
@@ -42,9 +76,24 @@ public interface WalletActivityRepository extends JpaRepository<WalletActivity, 
      * @param pageable 페이지 정보
      * @return 최신순 지갑 활동 페이지
      */
-    Page<WalletActivity> findByWalletAddressAndIdLessThanOrderByCreatedAtDesc(
-        String walletAddress,
-        Long id,
+    @Query("""
+        select
+            wa.id as activityId,
+            wa.type as type,
+            wa.description as description,
+            tx.txId as txId,
+            wa.jackAmount as jackAmount,
+            wa.potAmount as potAmount,
+            wa.createdAt as createdAt
+        from WalletActivity wa
+        left join wa.transaction tx
+        where wa.wallet.address = :walletAddress
+          and wa.id < :id
+        order by wa.createdAt desc
+        """)
+    Slice<WalletActivityView> findSliceByWalletAddressAndIdLessThanOrderByCreatedAtDesc(
+        @Param("walletAddress") String walletAddress,
+        @Param("id") Long id,
         Pageable pageable
     );
 
@@ -57,10 +106,26 @@ public interface WalletActivityRepository extends JpaRepository<WalletActivity, 
      * @param pageable 페이지 정보
      * @return 최신순 지갑 활동 페이지
      */
-    Page<WalletActivity> findByWalletAddressAndTypeAndIdLessThanOrderByCreatedAtDesc(
-        String walletAddress,
-        WalletActivityType type,
-        Long id,
+    @Query("""
+        select
+            wa.id as activityId,
+            wa.type as type,
+            wa.description as description,
+            tx.txId as txId,
+            wa.jackAmount as jackAmount,
+            wa.potAmount as potAmount,
+            wa.createdAt as createdAt
+        from WalletActivity wa
+        left join wa.transaction tx
+        where wa.wallet.address = :walletAddress
+          and wa.type = :type
+          and wa.id < :id
+        order by wa.createdAt desc
+        """)
+    Slice<WalletActivityView> findSliceByWalletAddressAndTypeAndIdLessThanOrderByCreatedAtDesc(
+        @Param("walletAddress") String walletAddress,
+        @Param("type") WalletActivityType type,
+        @Param("id") Long id,
         Pageable pageable
     );
 

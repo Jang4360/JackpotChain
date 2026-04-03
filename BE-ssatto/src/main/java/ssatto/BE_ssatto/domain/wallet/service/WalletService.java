@@ -4,6 +4,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Slice;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
@@ -24,10 +25,10 @@ import ssatto.BE_ssatto.domain.wallet.dto.WalletUtxoListResponse;
 import ssatto.BE_ssatto.domain.wallet.exception.InvalidWalletRequestException;
 import ssatto.BE_ssatto.domain.wallet.exception.WalletAddressDuplicatedException;
 import ssatto.BE_ssatto.domain.wallet.exception.WalletNotFoundException;
-import ssatto.BE_ssatto.domain.wallet.entity.WalletActivity;
 import ssatto.BE_ssatto.domain.wallet.entity.WalletActivityType;
 import ssatto.BE_ssatto.domain.wallet.entity.Wallet;
 import ssatto.BE_ssatto.domain.wallet.repository.WalletActivityRepository;
+import ssatto.BE_ssatto.domain.wallet.repository.WalletActivityView;
 import ssatto.BE_ssatto.domain.wallet.repository.WalletRepository;
 import ssatto.BE_ssatto.global.logging.BusinessEventLogger;
 import ssatto.BE_ssatto.global.logging.LoggingEventType;
@@ -173,20 +174,21 @@ public class WalletService {
         validateWalletSubject(authenticatedWalletAddress, address);
         validatePageSize(size);
         walletActivitiesReadGuard.assertRequestAllowed();
-        walletRepository.findByAddress(address)
-            .orElseThrow(WalletNotFoundException::new);
+        if (!walletRepository.existsByAddress(address)) {
+            throw new WalletNotFoundException();
+        }
 
         WalletActivityType activityType = parseActivityType(type);
         PageRequest pageRequest = PageRequest.of(0, size);
-        Page<WalletActivity> page = loadActivities(address, cursor, pageRequest, activityType);
-        List<WalletActivityItemResponse> activities = page.getContent().stream()
+        Slice<WalletActivityView> slice = loadActivities(address, cursor, pageRequest, activityType);
+        List<WalletActivityItemResponse> activities = slice.getContent().stream()
             .map(this::toActivityItem)
             .toList();
-        Long nextCursor = page.hasNext() && !activities.isEmpty()
+        Long nextCursor = slice.hasNext() && !activities.isEmpty()
             ? activities.getLast().activityId()
             : null;
 
-        return new WalletActivityCursorResponse(page.hasNext(), nextCursor, activities);
+        return new WalletActivityCursorResponse(slice.hasNext(), nextCursor, activities);
     }
 
     /**
@@ -241,7 +243,7 @@ public class WalletService {
         return addresses;
     }
 
-    private Page<WalletActivity> loadActivities(
+    private Slice<WalletActivityView> loadActivities(
         String address,
         Long cursor,
         PageRequest pageRequest,
@@ -249,13 +251,21 @@ public class WalletService {
     ) {
         if (cursor == null) {
             return activityType == null
-                ? walletActivityRepository.findByWalletAddressOrderByCreatedAtDesc(address, pageRequest)
-                : walletActivityRepository.findByWalletAddressAndTypeOrderByCreatedAtDesc(address, activityType, pageRequest);
+                ? walletActivityRepository.findSliceByWalletAddressOrderByCreatedAtDesc(address, pageRequest)
+                : walletActivityRepository.findSliceByWalletAddressAndTypeOrderByCreatedAtDesc(
+                    address,
+                    activityType,
+                    pageRequest
+                );
         }
 
         return activityType == null
-            ? walletActivityRepository.findByWalletAddressAndIdLessThanOrderByCreatedAtDesc(address, cursor, pageRequest)
-            : walletActivityRepository.findByWalletAddressAndTypeAndIdLessThanOrderByCreatedAtDesc(
+            ? walletActivityRepository.findSliceByWalletAddressAndIdLessThanOrderByCreatedAtDesc(
+                address,
+                cursor,
+                pageRequest
+            )
+            : walletActivityRepository.findSliceByWalletAddressAndTypeAndIdLessThanOrderByCreatedAtDesc(
                 address,
                 activityType,
                 cursor,
@@ -263,12 +273,12 @@ public class WalletService {
             );
     }
 
-    private WalletActivityItemResponse toActivityItem(WalletActivity activity) {
+    private WalletActivityItemResponse toActivityItem(WalletActivityView activity) {
         return new WalletActivityItemResponse(
-            activity.getId(),
+            activity.getActivityId(),
             activity.getType().name(),
             activity.getDescription(),
-            activity.getTransaction() == null ? null : activity.getTransaction().getTxId(),
+            activity.getTxId(),
             activity.getJackAmount(),
             activity.getPotAmount(),
             activity.getCreatedAt()
