@@ -30,8 +30,6 @@ Read first:
 - `blockchain/CLAUDE.md`         ← blockchain 작업 시
 - `nginx/CLAUDE.md`              ← infra 작업 시
 
-Task:
-
 Before coding:
 1. 영향받는 파일/레이어를 간단히 정리한다.
 2. 모호한 점이나 가정을 짧게 적는다.

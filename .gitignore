@@ -1,25 +1,35 @@
 .agents
 AGENTS.md
-**/node_modules
+
+# Dependencies and build outputs
+**/node_modules/
 **/dist/
 **/.vite/
-**/claude
-.env.local
-tmp/
+**/.gradle/
+**/build/
 
-# 성능 테스트 생성 파일 (개인키 포함)
+# Local workspace files
+.claude/
+.claire/
+**/claude/
+tmp/
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Performance test artifacts (may contain private keys)
 perf/fixtures/test-wallets.json
 perf/fixtures/commit-payloads.json
 perf/results/
-.claire/
-.claude/
-.env.local.example
 
-# Python 캐시 폴더 무시
+# Python caches
 **/__pycache__/
 *.py[cod]
 *$py.class
-
-# Pytest 캐시 무시 (사진에 같이 보이네요)
 .pytest_cache/
-**/__pycache__/*
